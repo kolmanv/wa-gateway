@@ -24,6 +24,9 @@ from urllib.parse import quote, urlparse
 import httpx2
 import jwt
 import uvicorn
+from cryptography.hazmat.primitives import hashes, padding as sym_padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from mcp.server.mcpserver import Context, Image, MCPServer
 from pypdf import PdfReader
 from mcp.server.transport_security import TransportSecuritySettings
@@ -195,8 +198,77 @@ def media_arrived(m, chat, kind=None, queue=True):
         downloads.put_nowait(m.get("id"))
 
 
+CDN_HOST = "mmg.whatsapp.net"
+CDN_MAX_BYTES = 100 * 2**20
+MEDIA_KEY_INFO = {
+    "image": b"WhatsApp Image Keys", "sticker": b"WhatsApp Image Keys", "product": b"WhatsApp Image Keys",
+    "audio": b"WhatsApp Audio Keys", "ptt": b"WhatsApp Audio Keys",
+    "video": b"WhatsApp Video Keys", "ptv": b"WhatsApp Video Keys", "gif": b"WhatsApp Video Keys",
+    "document": b"WhatsApp Document Keys",
+}
+
+
+def media_key_info(kind: str, mimetype: str = "") -> bytes:
+    if info := MEDIA_KEY_INFO.get(kind):
+        return info
+    return MEDIA_KEY_INFO.get((mimetype or "").split("/", 1)[0], MEDIA_KEY_INFO["document"])
+
+
+def decrypt_media(enc: bytes, media_key_b64: str, kind: str, mimetype: str = "",
+                  enc_filehash: str | None = None, filehash: str | None = None) -> bytes:
+    """Verify and decrypt a WhatsApp MMS blob (HKDF-SHA256 + AES-256-CBC + truncated HMAC-SHA256)."""
+    if len(enc) <= 10 or (len(enc) - 10) % 16 != 0:
+        raise ValueError("invalid encrypted media length")
+    if enc_filehash and base64.b64encode(hashlib.sha256(enc).digest()).decode() != enc_filehash:
+        raise ValueError("encrypted media hash mismatch")
+    mk = base64.b64decode(media_key_b64)
+    if len(mk) != 32:
+        raise ValueError("invalid mediaKey length")
+    expanded = HKDF(algorithm=hashes.SHA256(), length=112, salt=b"\x00" * 32,
+                    info=media_key_info(kind, mimetype)).derive(mk)
+    iv, cipher_key, mac_key = expanded[:16], expanded[16:48], expanded[48:80]
+    ciphertext, mac = enc[:-10], enc[-10:]
+    if not hmac.compare_digest(mac, hmac.new(mac_key, iv + ciphertext, hashlib.sha256).digest()[:10]):
+        raise ValueError("media MAC mismatch")
+    dec = Cipher(algorithms.AES(cipher_key), modes.CBC(iv)).decryptor()
+    unpadder = sym_padding.PKCS7(128).unpadder()
+    plain = unpadder.update(dec.update(ciphertext) + dec.finalize()) + unpadder.finalize()
+    if filehash and base64.b64encode(hashlib.sha256(plain).digest()).decode() != filehash:
+        raise ValueError("decrypted media hash mismatch")
+    return plain
+
+
+async def cdn_get(direct_path: str) -> bytes:
+    """Download an encrypted media blob directly from WhatsApp's CDN without invoking Chrome."""
+    if not (isinstance(direct_path, str) and direct_path.startswith("/") and not direct_path.startswith("//")) \
+            or any(c.isspace() or ord(c) < 32 for c in direct_path):
+        raise ValueError("invalid WhatsApp CDN directPath")
+    url = f"https://{CDN_HOST}{direct_path}"
+    parsed = urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname != CDN_HOST or parsed.port or parsed.username or parsed.password:
+        raise ValueError("invalid WhatsApp CDN URL")
+    async with httpx2.AsyncClient(timeout=httpx2.Timeout(60.0, connect=10.0), follow_redirects=False,
+                                  headers={"User-Agent": "Mozilla/5.0"}) as http:
+        async with http.stream("GET", url) as r:
+            if r.status_code in (403, 404, 410):
+                raise LookupError(f"media expired on WhatsApp CDN (HTTP {r.status_code})")
+            r.raise_for_status()
+            try:
+                cl = int(r.headers.get("content-length") or 0)
+            except ValueError:
+                cl = 0
+            if cl > CDN_MAX_BYTES:
+                raise ValueError(f"media exceeds {CDN_MAX_BYTES // 2**20} MB download cap")
+            buf = bytearray()
+            async for chunk in r.aiter_bytes():
+                buf.extend(chunk)
+                if len(buf) > CDN_MAX_BYTES:
+                    raise ValueError(f"media exceeds {CDN_MAX_BYTES // 2**20} MB download cap")
+            return bytes(buf)
+
+
 async def save_media(msg_id, auto=True):
-    """Fetch one message's file through WAHA and store it under its SHA-256 (forwards are stored once)."""
+    """Fetch one message's metadata from WAHA, download+decrypt directly from WhatsApp's CDN, and store under SHA-256."""
     async with download_lock:
         if auto and auto_paused():   # queued before the pause
             db.execute("UPDATE media SET status='on_demand', reason='automatic saving paused' WHERE msg_id=?", (msg_id,))
@@ -206,32 +278,42 @@ async def save_media(msg_id, auto=True):
             await asyncio.sleep(60)
         kv_set("downloads", [t for t in kv_get("downloads", []) if t > time.time() - 3600] + [time.time()])
         row = db.execute("SELECT * FROM media WHERE msg_id=?", (msg_id,)).fetchone()
+        waha_timed_out = False
         try:
-            msg = await waha("GET", f"/api/{SESSION}/chats/{row['chat_id']}/messages/{msg_id}",
-                             params={"downloadMedia": "true"})
+            try:
+                msg = await waha("GET", f"/api/{SESSION}/chats/{row['chat_id']}/messages/{msg_id}",
+                                 params={"downloadMedia": "false"})
+            except httpx2.TimeoutException:
+                waha_timed_out = True
+                raise
+            d = (msg or {}).get("_data") or {}
             media = (msg or {}).get("media") or {}
-            if not media.get("url"):
-                raise LookupError(media.get("error") or "WhatsApp returned no file")
-            content = await waha("GET", urlparse(media["url"]).path, raw=True)
+            direct_path, media_key = d.get("directPath"), d.get("mediaKey")
+            if not (direct_path and media_key):
+                raise LookupError(media.get("error") or "WhatsApp message has no downloadable media metadata")
+            enc = await cdn_get(direct_path)
+            content = decrypt_media(enc, media_key, d.get("type") or row["type"] or "",
+                                    media.get("mimetype") or d.get("mimetype") or row["mimetype"] or "",
+                                    d.get("encFilehash"), d.get("filehash"))
         except Exception as e:
             attempts = row["attempts"] + 1
             if isinstance(e, httpx2.HTTPStatusError) and e.response.status_code == 404:
                 e = "WhatsApp Web doesn't have this message (view-once, or no longer loaded)"
-            timed_out = isinstance(e, httpx2.TimeoutException)
-            if timed_out:  # a hung download blocks WhatsApp Web until WAHA restarts it
+            if waha_timed_out:  # a hung WAHA call can block WhatsApp Web until WAHA restarts it
                 status, e = "on_demand", "download timed out, which can hang WhatsApp Web: fetched only on request"
             else:
                 status = "expired" if isinstance(e, LookupError) else ("waiting" if auto and attempts < 3 else "failed")
             db.execute("UPDATE media SET status=?, reason=?, attempts=? WHERE msg_id=?",
                        (status, str(e)[:200], attempts, msg_id))
             log.info("media %s %s: %s", msg_id, status, e)
-            if timed_out:
+            if waha_timed_out:
                 await pause_auto("a download timed out")
-            if status == "waiting":
+            if status == "waiting" and downloads:
                 asyncio.get_running_loop().call_later(600 * attempts, downloads.put_nowait, msg_id)
             return
         sha = hashlib.sha256(content).hexdigest()
-        mime = (media.get("mimetype") or row["mimetype"] or "").split(";")[0].strip()
+        mime = (media.get("mimetype") or d.get("mimetype") or row["mimetype"] or "").split(";")[0].strip()
+        filename = media.get("filename") or d.get("filename")
         rel = f"{sha[:2]}/{sha}{mimetypes.guess_extension(mime) or '.bin'}"
         path = os.path.join(MEDIA_DIR, rel)
         if not os.path.exists(path):
@@ -243,7 +325,7 @@ async def save_media(msg_id, auto=True):
         db.execute("UPDATE media SET status='saved', reason=NULL, attempts=attempts+1, sha256=?, path=?, saved_at=?,"
                    " delete_after=?, mimetype=coalesce(mimetype, ?), filename=coalesce(filename, ?),"
                    " size=coalesce(size, ?) WHERE msg_id=?",
-                   (sha, rel, now, now + MEDIA["keep_days"] * 86400 if MEDIA["keep_days"] else None, mime, media.get("filename"), len(content), msg_id))
+                   (sha, rel, now, now + MEDIA["keep_days"] * 86400 if MEDIA["keep_days"] else None, mime, filename, len(content), msg_id))
         want_transcript(row["type"], sha, row["duration"])
         await resume_auto()
 

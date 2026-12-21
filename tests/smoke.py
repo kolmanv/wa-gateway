@@ -102,18 +102,58 @@ ok(r.status_code in (400, 403, 421), f"foreign Host header rejected ({r.status_c
 
 # --- media -------------------------------------------------------------------
 import base64
+from cryptography.hazmat.primitives import hashes as _hashes, padding as _sym_padding
+from cryptography.hazmat.primitives.ciphers import Cipher as _Cipher, algorithms as _algorithms, modes as _modes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF as _HKDF
+
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
-files = {"/api/files/default/p.png": PNG, "/api/files/default/v.oga": b"OggS voice"}
+
+def encrypt_wa(plain: bytes, kind: str, mk: bytes = b"\x11" * 32):
+    expanded = _HKDF(algorithm=_hashes.SHA256(), length=112, salt=b"\x00" * 32,
+                     info=app.media_key_info(kind)).derive(mk)
+    iv, ck, mac_key = expanded[:16], expanded[16:48], expanded[48:80]
+    padder = _sym_padding.PKCS7(128).padder()
+    padded = padder.update(plain) + padder.finalize()
+    enc_fn = _Cipher(_algorithms.AES(ck), _modes.CBC(iv)).encryptor()
+    ct = enc_fn.update(padded) + enc_fn.finalize()
+    mac = hmac.new(mac_key, iv + ct, hashlib.sha256).digest()[:10]
+    blob = ct + mac
+    return blob, {
+        "mediaKey": base64.b64encode(mk).decode(),
+        "encFilehash": base64.b64encode(hashlib.sha256(blob).digest()).decode(),
+        "filehash": base64.b64encode(hashlib.sha256(plain).digest()).decode(),
+    }
+
+PNG_ENC, PNG_META = encrypt_wa(PNG, "image", b"\x11" * 32)
+PTT_ENC, PTT_META = encrypt_wa(b"OggS voice", "ptt", b"\x22" * 32)
+cdn_blobs = {"/v/t62/p.enc": PNG_ENC, "/v/t62/v.enc": PTT_ENC}
 seen = []
+seen_params = []
 async def fake_waha(method, path, raw=False, **kw):
-    app.guard(method, path); seen.append(path)
-    if raw: return files[path]
+    app.guard(method, path); seen.append(path); seen_params.append(kw.get("params"))
     mid = path.rsplit("/", 1)[1]
-    url = {"img1": "p.png", "img2": "p.png", "ptt1": "v.oga", "old1": "p.png", "img4": "p.png"}.get(mid)
-    if not url: return {"media": {"url": None, "error": "media expired"}}
-    return {"media": {"url": f"http://waha:3000/api/files/default/{url}",
-                      "mimetype": "image/png" if url.endswith("png") else "audio/ogg; codecs=opus"}}
+    spec = {
+        "img1": ("/v/t62/p.enc", "image", "image/png", PNG_META),
+        "img2": ("/v/t62/p.enc", "image", "image/png", PNG_META),
+        "ptt1": ("/v/t62/v.enc", "ptt", "audio/ogg; codecs=opus", PTT_META),
+        "old1": ("/v/t62/p.enc", "image", "image/png", PNG_META),
+        "img4": ("/v/t62/p.enc", "image", "image/png", PNG_META),
+        "cdn404": ("/v/t62/missing.enc", "image", "image/png", PNG_META),
+        "cdnslow": ("/v/t62/slow.enc", "ptt", "audio/ogg; codecs=opus", PTT_META),
+    }.get(mid)
+    if not spec: return {"media": {"url": None, "error": "media expired"}, "_data": {}}
+    dp, kind, mime, meta = spec
+    return {"media": {"url": None, "mimetype": mime},
+            "_data": {"type": kind, "mimetype": mime, "directPath": dp, **meta}}
+async def fake_cdn(direct_path):
+    if direct_path == "/v/t62/missing.enc":
+        raise LookupError("media expired on WhatsApp CDN (HTTP 404)")
+    if direct_path == "/v/t62/slow.enc":
+        raise httpx2.ReadTimeout("cdn timed out")
+    return cdn_blobs[direct_path]
 app.waha = fake_waha
+real_cdn_get = app.cdn_get
+app.cdn_get = fake_cdn
 app.kv_set("state", {"status": "ok", "detail": "", "since": time.time()})
 def mm(i, chat, kind, mime, **d):
     x = m(i, chat, "me@c.us", "caption " + i); x["hasMedia"] = True
@@ -141,6 +181,32 @@ ok(app.db.execute("select count(distinct path) from media where msg_id in ('img1
    "forwarded copy stored once")
 ok(app.db.execute("select duration from media where msg_id='ptt1'").fetchone()[0] == 7.0, "voice note duration kept")
 ok(app.db.execute("select status from media where msg_id='gone1'").fetchone()[0] == "expired", "expired media marked")
+ok(all((p or {}).get("downloadMedia") == "false" for p in seen_params), "save_media never asks WAHA/Chrome to downloadMedia=true")
+# --- direct CDN decrypt security & edge checks ---
+try: app.decrypt_media(PNG_ENC[:-1] + bytes([PNG_ENC[-1] ^ 1]), PNG_META["mediaKey"], "image"); ok(False, "tampered MAC")
+except ValueError as e: ok("MAC" in str(e), "decrypt_media rejects tampered MAC")
+try: app.decrypt_media(PNG_ENC, PNG_META["mediaKey"], "image", enc_filehash="bad=="); ok(False, "bad enc hash")
+except ValueError as e: ok("encrypted" in str(e), "decrypt_media rejects encFilehash mismatch")
+try: app.decrypt_media(PNG_ENC, PNG_META["mediaKey"], "image", filehash="bad=="); ok(False, "bad plain hash")
+except ValueError as e: ok("decrypted" in str(e), "decrypt_media rejects filehash mismatch")
+bad_ok = True
+for bad_dp in ["//evil.example/x", "https://evil.example/x", "/v/t62/a b", "/v/t62/\n", "@evil.example/x", ""]:
+    try:
+        asyncio.run(real_cdn_get(bad_dp))
+        bad_ok = False
+    except ValueError:
+        pass
+ok(bad_ok, "cdn_get rejects invalid or SSRF directPath values")
+hook("message.any", mm("cdn404", "x@c.us", "image", "image/png"))
+asyncio.run(app.save_media("cdn404"))
+ok(app.db.execute("select status from media where msg_id='cdn404'").fetchone()[0] == "expired"
+   and app.auto_paused() is None, "CDN 404 marks expired without pausing auto-downloads")
+hook("message.any", mm("cdnslow", "x@c.us", "ptt", "audio/ogg; codecs=opus"))
+async def run_cdnslow(): await app.save_media("cdnslow")
+asyncio.run(run_cdnslow())
+r_cs = app.db.execute("select status, attempts from media where msg_id='cdnslow'").fetchone()
+ok(r_cs["status"] == "waiting" and r_cs["attempts"] == 1 and app.auto_paused() is None,
+   "CDN timeout retries without pausing WAHA")
 def raw(cid, tool, **args):
     h = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
          "MCP-Protocol-Version": "2025-06-18", "Cf-Access-Jwt-Assertion": tok(cid)}
