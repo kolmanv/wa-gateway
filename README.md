@@ -22,6 +22,9 @@ WhatsApp ── WAHA (WEBJS: real WhatsApp Web in Chrome, pinned build) ──we
   Rules in `media.json` (see `media.example.json`); `skip_chats` takes chat ids with `"*"` or a list of types.
   The only extra WAHA calls are "get one message with its file" and "fetch that file"; WAHA's own bulk media
   download stays off.
+  A download that times out can hang WhatsApp Web, so the first one pauses automatic saving for `pause_hours`
+  (default 6): new files are then saved only on `request_media`, and every tool response carries `media_saving`
+  saying so. After the pause the next file is tried again; any saved file ends the pause early.
 - **Transcripts, locally.** With `KATZRAN_URL`/`KATZRAN_TOKEN` set, saved voice notes and audio up to
   `transcribe_max_minutes` are sent to [katzran](https://github.com/kolmanv/katzran), a self-hosted speech-to-text
   service (Hebrew, Russian, English, switching mid-note), one at a time; longer ones and video on `request_media`.

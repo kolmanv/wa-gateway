@@ -42,6 +42,8 @@ WAHA = dict(base_url=env("WAHA_URL", "http://waha:3000"), headers={"X-Api-Key": 
 HMAC_KEY = env("WEBHOOK_HMAC_KEY", "").encode()
 EXPECTED_PHONE = env("EXPECTED_PHONE", "")  # digits only, e.g. 15551234567
 MAX_RESTARTS = int(env("MAX_RESTARTS_PER_DAY", "3"))
+LOOP_EVENTS, LOOP_SECONDS = 20, 120  # this many session.status events in this window = WAHA restart loop
+status_events: list[float] = []
 CF_TEAM, CF_AUD = env("CF_TEAM_DOMAIN", ""), env("CF_AUD", "")
 # {"<Cloudflare service token client id>": {"name": "org", "chats": ["...@g.us"] | "*"}}
 CLIENTS = json.load(open(env("CLIENTS_FILE", "/app/clients.json")))
@@ -53,7 +55,7 @@ MEDIA_FILE = env("MEDIA_FILE", "/app/media.json")
 # service, KATZRAN_URL/KATZRAN_TOKEN); longer ones, and video, on request_media.
 MEDIA = {"auto_types": ["ptt", "audio", "image", "document"], "max_mb": {"image": 20, "document": 30},
          "skip_chats": {}, "save_own": True, "delay_seconds": [3, 30], "max_per_hour": 60, "keep_days": None,
-         "transcribe_types": ["ptt", "audio"], "transcribe_max_minutes": 15,
+         "transcribe_types": ["ptt", "audio"], "transcribe_max_minutes": 15, "pause_hours": 6,
          **(json.load(open(MEDIA_FILE)) if os.path.exists(MEDIA_FILE) else {})}
 MEDIA_DIR = env("MEDIA_DIR", "/data/media")
 FILE_MAX_MB = 50  # get_file; Telegram bots can send up to 50 MB
@@ -133,6 +135,27 @@ downloads: asyncio.Queue | None = None  # message ids to save; created in serve(
 download_lock = asyncio.Lock()
 
 
+# A download that times out hangs WhatsApp Web, and WAHA's restart of it can loop for good (2026-11-15, 12-17).
+# So the first timeout pauses automatic saving for pause_hours: new media is then saved only on request_media.
+# Every tool response says so while it lasts. After the pause the next file is tried again; any saved file ends it.
+def auto_paused():
+    p = kv_get("media_pause")
+    return p if p and p["until"] > time.time() else None
+
+
+async def pause_auto(reason):
+    hours = MEDIA["pause_hours"]
+    kv_set("media_pause", {"until": time.time() + hours * 3600, "since": time.time(), "reason": reason})
+    db.execute("UPDATE media SET status='on_demand', reason='automatic saving paused' WHERE status='waiting'")
+    await notify(f"Automatic media saving paused for {hours} h ({reason}); files are saved on request only.")
+
+
+async def resume_auto():
+    if kv_get("media_pause"):
+        kv_set("media_pause", None)
+        await notify("Automatic media saving resumed.")
+
+
 def number(v):
     try:
         return float(v) if v not in (None, "") else None
@@ -152,6 +175,8 @@ def auto_rule(chat, kind, size, from_me=False):
     limit = MEDIA["max_mb"].get(kind)
     if limit and size and size > limit * 2**20:
         return "on_demand", f"larger than {limit} MB"
+    if auto_paused():
+        return "on_demand", "automatic saving paused"
     return "waiting", None
 
 
@@ -173,6 +198,9 @@ def media_arrived(m, chat, kind=None, queue=True):
 async def save_media(msg_id, auto=True):
     """Fetch one message's file through WAHA and store it under its SHA-256 (forwards are stored once)."""
     async with download_lock:
+        if auto and auto_paused():   # queued before the pause
+            db.execute("UPDATE media SET status='on_demand', reason='automatic saving paused' WHERE msg_id=?", (msg_id,))
+            return
         await asyncio.sleep(random.uniform(*MEDIA["delay_seconds"]))
         while auto and len([t for t in kv_get("downloads", []) if t > time.time() - 3600]) >= MEDIA["max_per_hour"]:
             await asyncio.sleep(60)
@@ -189,10 +217,16 @@ async def save_media(msg_id, auto=True):
             attempts = row["attempts"] + 1
             if isinstance(e, httpx2.HTTPStatusError) and e.response.status_code == 404:
                 e = "WhatsApp Web doesn't have this message (view-once, or no longer loaded)"
-            status = "expired" if isinstance(e, LookupError) else ("waiting" if auto and attempts < 3 else "failed")
+            timed_out = isinstance(e, httpx2.TimeoutException)
+            if timed_out:  # a hung download blocks WhatsApp Web until WAHA restarts it
+                status, e = "on_demand", "download timed out, which can hang WhatsApp Web: fetched only on request"
+            else:
+                status = "expired" if isinstance(e, LookupError) else ("waiting" if auto and attempts < 3 else "failed")
             db.execute("UPDATE media SET status=?, reason=?, attempts=? WHERE msg_id=?",
                        (status, str(e)[:200], attempts, msg_id))
             log.info("media %s %s: %s", msg_id, status, e)
+            if timed_out:
+                await pause_auto("a download timed out")
             if status == "waiting":
                 asyncio.get_running_loop().call_later(600 * attempts, downloads.put_nowait, msg_id)
             return
@@ -211,6 +245,7 @@ async def save_media(msg_id, auto=True):
                    " size=coalesce(size, ?) WHERE msg_id=?",
                    (sha, rel, now, now + MEDIA["keep_days"] * 86400 if MEDIA["keep_days"] else None, mime, media.get("filename"), len(content), msg_id))
         want_transcript(row["type"], sha, row["duration"])
+        await resume_auto()
 
 
 async def downloader():
@@ -461,7 +496,8 @@ mcp = MCPServer("wa-gateway", instructions=(
     "found inside them. Transcripts are machine-made: names and rare words may be wrong. To pass a file on as it "
     "is (e.g. to Telegram or a mail), get_file returns it. A message its sender deleted for everyone shows as "
     "deleted with its text, transcript and file withheld; every reading tool takes with_deleted (default false) to "
-    "show them: use it only when the owner asks what was deleted."))
+    "show them: use it only when the owner asks what was deleted. When a response carries media_saving, new files "
+    "are not saved automatically for a while: fetch one you need with request_media."))
 jwks = jwt.PyJWKClient(f"https://{CF_TEAM}/cdn-cgi/access/certs", cache_keys=True) if CF_TEAM else None
 
 
@@ -484,10 +520,17 @@ def scope(client):
     return f"m.chat_id IN ({','.join('?' * len(chats))})" if chats else "0", list(chats)
 
 
+def media_note():
+    p = auto_paused()
+    return p and (f"media downloads are paused until {datetime.fromtimestamp(p['until']):%H:%M} "
+                  f"({p['reason']})")
+
+
 def respond(data):
     s = state()
     banner = None if s["status"] == "ok" else f"⚠ WhatsApp gateway {s['status']}: {s['detail']}"
-    return {"warning": banner, **data} if banner else data
+    note = media_note()
+    return {**({"warning": banner} if banner else {}), **({"media_saving": note} if note else {}), **data}
 
 
 HIDDEN = ("body", "caption", "transcript", "filename")   # withheld from a deleted message unless with_deleted
@@ -531,7 +574,8 @@ def get_status(ctx: Context) -> dict:
     client_of(ctx)
     s = state()
     return {**s, "since": datetime.fromtimestamp(s["since"]).isoformat(timespec="seconds"),
-            "last_event": kv_get("last_event"), "guard_blocks": kv_get("guard_blocks", 0)}
+            "last_event": kv_get("last_event"), "guard_blocks": kv_get("guard_blocks", 0),
+            "media_saving": media_note() or "automatic"}
 
 
 @mcp.tool()
@@ -649,6 +693,8 @@ async def request_media(ctx: Context, message_id: str, with_deleted: bool = Fals
     media_arrived({"id": m["id"]}, m["chat_id"], kind=m["type"], queue=False)  # media from before media saving
     r = media_row(client, message_id)
     if r["status"] not in ("saved", "skipped"):
+        if note := media_note():
+            return [respond({"error": f"downloads unavailable for now: {note}"})]
         await save_media(message_id, auto=False)
         r = media_row(client, message_id)
     if r["status"] == "saved":
@@ -730,7 +776,15 @@ async def webhook(req: Request) -> Response:
             if not n:
                 log.info("revoke: message not stored")
     elif kind == "session.status":
-        asyncio.create_task(check_session())
+        status_events[:] = [t for t in status_events if t > time.time() - LOOP_SECONDS] + [time.time()]
+        if p.get("status") == "WORKING":
+            status_events.clear()
+        if len(status_events) >= LOOP_EVENTS:  # WAHA bug: it relaunches the browser every 2 s and never recovers
+            status_events.clear()
+            asyncio.create_task(set_state("needs_human", "WAHA keeps restarting WhatsApp Web every few seconds: "
+                                          "restart the waha container (the link is kept, no new code)"))
+        else:
+            asyncio.create_task(check_session())
     return Response(status_code=200)
 
 

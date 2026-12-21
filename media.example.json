@@ -7,5 +7,6 @@
   "max_per_hour": 60,
   "keep_days": null,
   "transcribe_types": ["ptt", "audio"],
-  "transcribe_max_minutes": 15
+  "transcribe_max_minutes": 15,
+  "pause_hours": 6
 }

@@ -109,7 +109,7 @@ async def fake_waha(method, path, raw=False, **kw):
     app.guard(method, path); seen.append(path)
     if raw: return files[path]
     mid = path.rsplit("/", 1)[1]
-    url = {"img1": "p.png", "img2": "p.png", "ptt1": "v.oga", "old1": "p.png"}.get(mid)
+    url = {"img1": "p.png", "img2": "p.png", "ptt1": "v.oga", "old1": "p.png", "img4": "p.png"}.get(mid)
     if not url: return {"media": {"url": None, "error": "media expired"}}
     return {"media": {"url": f"http://waha:3000/api/files/default/{url}",
                       "mimetype": "image/png" if url.endswith("png") else "audio/ogg; codecs=opus"}}
@@ -239,3 +239,52 @@ app.db.execute("update media set status='saved', sha256='zipsha', path=(select p
 raw("pid.access", "request_media", message_id="doc2")
 ok(app.db.execute("select count(*) from transcripts where sha256='zipsha'").fetchone()[0] == 0,
    "other documents get no transcript")
+
+# --- a download that times out is parked, not retried (it can hang WhatsApp Web) ----------
+async def slow_waha(method, path, raw=False, **kw):
+    raise httpx2.ReadTimeout("timed out")
+app.waha = slow_waha
+hook("message.any", mm("slow1", "x@c.us", "ptt", "audio/ogg; codecs=opus"))
+asyncio.run(app.save_media("slow1"))
+r = app.db.execute("select status, reason from media where msg_id='slow1'").fetchone()
+ok(r["status"] == "on_demand" and "timed out" in r["reason"], "timed-out download parked for request_media, no retry")
+ok(app.auto_paused() is not None, "a timed-out automatic download pauses automatic saving")
+app.waha = fake_waha
+hook("message.any", mm("img4", "x@c.us", "image", "image/png"))
+r = app.db.execute("select status, reason from media where msg_id='img4'").fetchone()
+ok(r["status"] == "on_demand" and "paused" in r["reason"], "while paused, new media waits for request_media")
+app.db.execute("update media set status='waiting' where msg_id='img4'"); asyncio.run(app.save_media("img4"))
+ok(app.db.execute("select status from media where msg_id='img4'").fetchone()[0] == "on_demand",
+   "while paused, an already queued download is not tried")
+note = call("pid.access", "list_chats").get("media_saving", "")
+ok("paused" in note and "paused" in call("pid.access", "get_status")["media_saving"],
+   "every response tells the bots downloads are paused")
+refused = call("pid.access", "request_media", message_id="img4")
+ok("unavailable" in refused.get("error", ""), "request_media refuses while downloads are paused")
+app.kv_set("media_pause", {"until": time.time() - 1, "since": time.time() - 7200, "reason": "test"})
+ok(app.auto_paused() is None, "the pause ends by itself after pause_hours")
+o = raw("pid.access", "request_media", message_id="img4")
+ok(app.auto_paused() is None and "media_saving" not in call("pid.access", "list_chats")
+   and call("pid.access", "get_status")["media_saving"] == "automatic", "a saved file works after pause ends")
+hook("message.any", mm("img5", "x@c.us", "image", "image/png"))
+ok(app.db.execute("select status from media where msg_id='img5'").fetchone()[0] == "waiting", "after resuming, media is saved again")
+app.waha = slow_waha
+hook("message.any", mm("slow2", "x@c.us", "video", "video/mp4"))
+call("pid.access", "request_media", message_id="slow2")
+ok(app.auto_paused() is not None, "a timed-out request_media also pauses downloads")
+app.waha = fake_waha
+app.kv_set("media_pause", None)
+
+# --- WAHA restart loop: many session.status events in a short time ask for a waha restart ---
+checks = []
+async def no_check(): checks.append(1)
+app.check_session = no_check
+app.kv_set("state", {"status": "ok", "detail": "", "since": time.time()})
+for _ in range(app.LOOP_EVENTS - 1): hook("session.status", {"status": "STARTING"})
+time.sleep(0.5)
+ok(app.state()["status"] == "ok" and len(checks) == app.LOOP_EVENTS - 1, "a few session changes: normal checks")
+hook("session.status", {"status": "FAILED"}); time.sleep(0.5)
+ok(app.state()["status"] == "needs_human" and "restart the waha container" in app.state()["detail"],
+   "WAHA restart loop detected: asks for a waha restart")
+hook("session.status", {"status": "WORKING"}); time.sleep(0.5)
+ok(not app.status_events and len(checks) == app.LOOP_EVENTS, "WORKING clears the loop count and checks again")
