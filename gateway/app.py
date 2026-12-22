@@ -590,6 +590,10 @@ mcp = MCPServer("wa-gateway", instructions=(
 jwks = jwt.PyJWKClient(f"https://{CF_TEAM}/cdn-cgi/access/certs", cache_keys=True) if CF_TEAM else None
 
 
+def token_digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
 def expected_phone():
     return EXPECTED_PHONE or kv_get("expected_phone", "")
 
@@ -598,7 +602,7 @@ def client_of(ctx: Context) -> dict:
     headers = ctx.headers or {}
     token, auth = headers.get("cf-access-jwt-assertion"), headers.get("authorization", "")
     if ADMIN_TOKEN and not token and auth.startswith("Bearer "):  # a client the keeper set up (Cloudflare first)
-        digest = hashlib.sha256(auth.removeprefix("Bearer ").strip().encode()).hexdigest()
+        digest = token_digest(auth.removeprefix("Bearer ").strip())
         client = next((c for c in kv_get("clients", {}).values() if hmac.compare_digest(c["token"], digest)), None)
     else:
         if not (token and jwks):
@@ -912,14 +916,24 @@ async def admin_pair(req):
     phone = re.sub(r"\D", "", (await req.json())["phone"])
     if not 8 <= len(phone) <= 15:
         raise ValueError("phone: digits with the country code")
-    async with pair_lock:  # a retry or double tap waits, so the code already shown stays valid
-        if EXPECTED_PHONE or state()["status"] not in ("needs_human", "starting", "pairing"):  # fixed number, or maybe still linked
-            return JSONResponse({"error": "already linked or the number is fixed"}, status_code=409)
+    async with pair_lock:
+        last = kv_get("pair_code", {})
+        if last.get("phone") == phone and kv_get("pairing_until", 0) > time.time():  # a retry: the code shown stays valid
+            return {"code": last["code"]}
+        try:
+            linked = (await waha("GET", f"/api/sessions/{SESSION}")).get("status") == "WORKING"
+        except httpx2.HTTPStatusError:
+            linked = False  # no session yet
+        if EXPECTED_PHONE or linked or state()["status"] not in ("needs_human", "starting", "pairing"):
+            return JSONResponse({"error": "still linked (unlink it in WhatsApp first), or the number is fixed"}, status_code=409)
         try:
             code = await asyncio.to_thread(request_code, phone)
-        except Exception as e:  # WAHA's fault, not the caller's: 502
+        except Exception as e:  # WAHA's fault, not the caller's: 502, and the real state again
+            kv_set("pairing_until", 0)
+            await set_state("needs_human", f"pairing failed: {e}")
             raise RuntimeError(f"WAHA: {e}") from e
         kv_set("expected_phone", phone)
+        kv_set("pair_code", {"phone": phone, "code": code})
         return {"code": code}
 
 
@@ -951,7 +965,7 @@ async def admin_client(req):
         if not chats_ok or not isinstance(token, str) or len(token) < 32 or token == ADMIN_TOKEN:
             raise ValueError("chats: a list of chat ids or \"*\"; token: 32+ characters, not the admin token")
         # "token:" keeps its get_new_messages cursor apart from a Cloudflare client of the same name
-        digest = hashlib.sha256(token.encode()).hexdigest()
+        digest = token_digest(token)
         if any(c["token"] == digest for n, c in clients.items() if n != name):
             raise ValueError("token: already used by another client")
         clients[name] = {"name": f"token:{name}", "token": digest, "chats": chats}

@@ -382,13 +382,26 @@ ok(app.db.execute("SELECT seq FROM cursors WHERE client='personal'").fetchone() 
 ok(H.put("/admin/clients/x", headers=A, json={"token": "a" * 40, "chats": []}).status_code == 400, "the admin token can't be a client token")
 ok(H.put("/admin/clients/dup", headers=A, json={"token": T, "chats": []}).status_code == 400, "one token, one client")
 H.delete("/admin/clients/personal", headers=A)
-app.request_code = lambda phone: "ABCD1234"
+ok(call("badaud", "list_chats", auth="Bearer " + T).startswith("ERROR"), "a bad Cloudflare token never falls back to the bearer token")
+async def unlinked(method, path, raw=False, **kw): return {"status": "STOPPED"}
+app.waha = unlinked
+app.request_code = lambda phone: (app.kv_set("pairing_until", time.time() + 600), "ABCD1234")[1]   # like the real one
 app.kv_set("state", {"status": "ok", "detail": "", "since": time.time()})
 ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).status_code == 409, "no pairing over a live link")
 app.kv_set("state", {"status": "needs_human", "detail": "logged out", "since": time.time()})
 r = H.post("/admin/pair", headers=A, json={"phone": "+1 555 123 4567"})
 ok(r.json()["code"] == "ABCD1234" and app.expected_phone() == "15551234567", "pair returns the code and keeps the phone")
 ok(H.post("/admin/pair", headers=A, json={"phone": "12"}).status_code == 400, "bad phone refused")
+app.request_code = lambda phone: "ZZZZ0000"
+ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).json()["code"] == "ABCD1234", "a retry gets the same code")
+app.kv_set("pairing_until", 0)
+async def linked(method, path, raw=False, **kw): return {"status": "WORKING"}
+app.waha = linked
+ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).status_code == 409, "no pairing while WAHA is still linked")
+def fails(phone): raise RuntimeError("guard")
+app.waha, app.request_code = unlinked, fails
+ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).status_code == 502 and "pairing failed" in app.state()["detail"],
+   "a failed pairing is a 502 and shows the real state")
 
 # the watchdog stops a link to another number than the one /admin/pair was given
 stops = []

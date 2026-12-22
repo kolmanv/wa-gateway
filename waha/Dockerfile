@@ -15,7 +15,8 @@ RUN f=/app/node_modules/whatsapp-web.js/src/util/Injected/Utils.js \
 #   docker build --build-arg WA_WEB_VERSION=2.3000.x --build-arg WA_WEB_SHA256=<sha256 of that page> waha
 # The page runs inside the logged-in session, so it must match the checksum.
 # Then run it with WAHA_WEBJS_CACHE_TYPE=local and WAHA_WEBJS_WEB_VERSION=<the same version>. Without it,
-# scripts/pin-webversion.sh and the mount in docker-compose.yml do the same.
+# scripts/pin-webversion.sh and the mount in docker-compose.yml do the same (drop that webcache mount when building
+# with WA_WEB_VERSION: a missing host file would hide the page baked into the image).
 ARG WA_WEB_VERSION=
 ARG WA_WEB_SHA256=
 RUN [ -z "$WA_WEB_VERSION" ] || node -e "const [url, out, sum] = process.argv.slice(1); fetch(url).then(r => r.ok ? r.arrayBuffer() : Promise.reject(r.status)).then(b => { const t = Buffer.from(b); \
