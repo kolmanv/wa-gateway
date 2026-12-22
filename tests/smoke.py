@@ -376,8 +376,9 @@ ok(call("Bearer " + T, "list_chats").startswith("ERROR"), "stop sharing revokes 
 ok(not str(call("pid.access", "list_chats", auth="Basic xyz")).startswith("ERROR"), "a Cloudflare client still works with another Authorization header")
 H.put("/admin/clients/personal", headers=A, json={"token": T, "chats": "*"})
 before = app.db.execute("SELECT seq FROM cursors WHERE client='personal'").fetchone()
-call("Bearer " + T, "get_new_messages")
-ok(app.db.execute("SELECT seq FROM cursors WHERE client='personal'").fetchone() == before,
+ok(not str(call("Bearer " + T, "get_new_messages")).startswith("ERROR"), "a token client reads new messages")
+ok(app.db.execute("SELECT seq FROM cursors WHERE client='personal'").fetchone() == before and
+   app.db.execute("SELECT 1 FROM cursors WHERE client='token:personal'").fetchone(),
    "a token client named like a Cloudflare client keeps its own cursor")
 ok(H.put("/admin/clients/x", headers=A, json={"token": "a" * 40, "chats": []}).status_code == 400, "the admin token can't be a client token")
 ok(H.put("/admin/clients/dup", headers=A, json={"token": T, "chats": []}).status_code == 400, "one token, one client")
@@ -394,7 +395,9 @@ ok(r.json()["code"] == "ABCD1234" and app.expected_phone() == "15551234567", "pa
 ok(H.post("/admin/pair", headers=A, json={"phone": "12"}).status_code == 400, "bad phone refused")
 app.request_code = lambda phone: "ZZZZ0000"
 ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).json()["code"] == "ABCD1234", "a retry gets the same code")
-app.kv_set("pairing_until", 0)
+app.kv_set("pair_code", {**app.kv_get("pair_code"), "at": time.time() - 61})
+ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).json()["code"] == "ZZZZ0000", "a minute later: a new code")
+app.kv_set("pair_code", {})   # past the retry window
 async def linked(method, path, raw=False, **kw): return {"status": "WORKING"}
 app.waha = linked
 ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).status_code == 409, "no pairing while WAHA is still linked")

@@ -603,7 +603,7 @@ def client_of(ctx: Context) -> dict:
     token, auth = headers.get("cf-access-jwt-assertion"), headers.get("authorization", "")
     if ADMIN_TOKEN and not token and auth.startswith("Bearer "):  # a client the keeper set up (Cloudflare first)
         digest = token_digest(auth.removeprefix("Bearer ").strip())
-        client = next((c for c in kv_get("clients", {}).values() if hmac.compare_digest(c["token"], digest)), None)
+        client = {c["token"]: c for c in kv_get("clients", {}).values()}.get(digest)  # digests of 32+ char secrets: unique
     else:
         if not (token and jwks):
             raise PermissionError("missing Cloudflare Access token")
@@ -918,7 +918,7 @@ async def admin_pair(req):
         raise ValueError("phone: digits with the country code")
     async with pair_lock:
         last = kv_get("pair_code", {})
-        if last.get("phone") == phone and kv_get("pairing_until", 0) > time.time():  # a retry: the code shown stays valid
+        if last.get("phone") == phone and time.time() - last.get("at", 0) < 60:  # a quick retry: the code shown stays valid
             return {"code": last["code"]}
         try:
             linked = (await waha("GET", f"/api/sessions/{SESSION}")).get("status") == "WORKING"
@@ -933,7 +933,7 @@ async def admin_pair(req):
             await set_state("needs_human", f"pairing failed: {e}")
             raise RuntimeError(f"WAHA: {e}") from e
         kv_set("expected_phone", phone)
-        kv_set("pair_code", {"phone": phone, "code": code})
+        kv_set("pair_code", {"phone": phone, "code": code, "at": time.time()})
         return {"code": code}
 
 
