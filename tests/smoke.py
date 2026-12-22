@@ -40,6 +40,7 @@ def call(cid, tool, **args):
     h = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
          "MCP-Protocol-Version": "2025-06-18"}
     if cid and cid.startswith("Bearer "): h["Authorization"] = cid   # a client the keeper set up
+    elif cid and "|" in cid: h["Cf-Access-Jwt-Assertion"], h["Authorization"] = tok(cid.split("|")[0]), cid.split("|")[1]
     elif cid: h["Cf-Access-Jwt-Assertion"] = tok(cid) if cid != "badaud" else tok("pid.access", aud="other")
     r = H.post("/mcp", headers=h, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                         "params": {"name": tool, "arguments": args}})
@@ -371,7 +372,18 @@ ok(call("Bearer " + "u" * 40, "list_chats").startswith("ERROR"), "unknown token 
 ok(call("Bearer " + "a" * 40, "list_chats").startswith("ERROR"), "the admin token is not a client")
 H.delete("/admin/clients/finance", headers=A)
 ok(call("Bearer " + T, "list_chats").startswith("ERROR"), "stop sharing revokes at once")
+ok(not str(call("pid.access|Basic xyz", "list_chats")).startswith("ERROR"), "a Cloudflare client still works with another Authorization header")
+H.put("/admin/clients/personal", headers=A, json={"token": T, "chats": "*"})
+before = app.db.execute("SELECT seq FROM cursors WHERE client='personal'").fetchone()
+call("Bearer " + T, "get_new_messages")
+ok(app.db.execute("SELECT seq FROM cursors WHERE client='personal'").fetchone() == before,
+   "a token client named like a Cloudflare client keeps its own cursor")
+ok(H.put("/admin/clients/x", headers=A, json={"token": "a" * 40, "chats": []}).status_code == 400, "the admin token can't be a client token")
+H.delete("/admin/clients/personal", headers=A)
 app.request_code = lambda phone: "ABCD1234"
+app.kv_set("state", {"status": "ok", "detail": "", "since": time.time()})
+ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).status_code == 409, "no pairing over a live link")
+app.kv_set("state", {"status": "needs_human", "detail": "logged out", "since": time.time()})
 r = H.post("/admin/pair", headers=A, json={"phone": "+1 555 123 4567"})
 ok(r.json()["code"] == "ABCD1234" and app.expected_phone() == "15551234567", "pair returns the code and keeps the phone")
 ok(H.post("/admin/pair", headers=A, json={"phone": "12"}).status_code == 400, "bad phone refused")

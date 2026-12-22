@@ -48,6 +48,8 @@ WAHA = dict(base_url=env("WAHA_URL", "http://waha:3000"), headers={"X-Api-Key": 
 HMAC_KEY = env("WEBHOOK_HMAC_KEY", "").encode()
 EXPECTED_PHONE = env("EXPECTED_PHONE", "")  # digits only, e.g. 15551234567; or set by /admin/pair
 ADMIN_TOKEN = env("ADMIN_TOKEN", "")  # the keeper's: linking, chat list, client scopes, status; /admin is off when unset
+if ADMIN_TOKEN and len(ADMIN_TOKEN) < 32:
+    sys.exit("ADMIN_TOKEN must be 32+ characters")
 MAX_RESTARTS = int(env("MAX_RESTARTS_PER_DAY", "3"))
 LOOP_EVENTS, LOOP_SECONDS = 20, 120  # this many session.status events in this window = WAHA restart loop
 status_events: list[float] = []
@@ -593,18 +595,16 @@ def expected_phone():
 
 def client_of(ctx: Context) -> dict:
     headers = ctx.headers or {}
-    if bearer := headers.get("authorization", "").removeprefix("Bearer ").strip():  # a client the keeper set up
-        digest = hashlib.sha256(bearer.encode()).hexdigest()
-        for client in kv_get("clients", {}).values():
-            if hmac.compare_digest(client["token"], digest):
-                return client
-        raise PermissionError("unknown client")
-    token = headers.get("cf-access-jwt-assertion")
-    if not (token and jwks):
-        raise PermissionError("missing Cloudflare Access token")
-    claims = jwt.decode(token, jwks.get_signing_key_from_jwt(token).key, algorithms=["RS256"],
-                        audience=CF_AUD, issuer=f"https://{CF_TEAM}")
-    client = CLIENTS.get(claims.get("common_name", ""))
+    token, auth = headers.get("cf-access-jwt-assertion"), headers.get("authorization", "")
+    if not token and auth.startswith("Bearer "):  # a client the keeper set up (Cloudflare clients are checked first)
+        digest = hashlib.sha256(auth.removeprefix("Bearer ").strip().encode()).hexdigest()
+        client = next((c for c in kv_get("clients", {}).values() if hmac.compare_digest(c["token"], digest)), None)
+    else:
+        if not (token and jwks):
+            raise PermissionError("missing Cloudflare Access token")
+        claims = jwt.decode(token, jwks.get_signing_key_from_jwt(token).key, algorithms=["RS256"],
+                            audience=CF_AUD, issuer=f"https://{CF_TEAM}")
+        client = CLIENTS.get(claims.get("common_name", ""))
     if not client:
         raise PermissionError("unknown client")
     return client
@@ -889,12 +889,15 @@ async def webhook(req: Request) -> Response:
 
 def admin(fn):
     async def route(req: Request) -> Response:
-        if not ADMIN_TOKEN or not hmac.compare_digest(req.headers.get("authorization", ""), f"Bearer {ADMIN_TOKEN}"):
+        if not ADMIN_TOKEN or not hmac.compare_digest(req.headers.get("authorization", "").encode(), f"Bearer {ADMIN_TOKEN}".encode()):
             return Response(status_code=404)
         try:
-            return JSONResponse(await fn(req))
+            return r if isinstance(r := await fn(req), Response) else JSONResponse(r)
         except (KeyError, ValueError, TypeError, json.JSONDecodeError) as e:
             return Response(f"bad request: {e}", status_code=400)
+        except Exception as e:  # WAHA and the like: not the caller's fault
+            log.warning("admin %s: %s", req.url.path, e)
+            return Response(f"failed: {e}", status_code=502)
     return route
 
 
@@ -905,8 +908,11 @@ async def admin_pair(req):
     phone = re.sub(r"\D", "", (await req.json())["phone"])
     if not 8 <= len(phone) <= 15:
         raise ValueError("phone: digits with the country code")
+    if EXPECTED_PHONE or state()["status"] == "ok":  # a set number, or a live link: unlink first, never replace it here
+        return JSONResponse({"error": "already linked or the number is fixed"}, status_code=409)
+    code = await asyncio.to_thread(request_code, phone)
     kv_set("expected_phone", phone)
-    return {"code": await asyncio.to_thread(request_code, phone)}
+    return {"code": code}
 
 
 @mcp.custom_route("/admin/status", methods=["GET"])
@@ -927,15 +933,17 @@ async def admin_chats(req):
 @admin
 async def admin_client(req):
     """PUT {token, chats: [...] | "*"} sets a client's token and scope; DELETE removes it (stop sharing)."""
-    name, clients = req.path_params["name"], kv_get("clients", {})
-    if req.method == "DELETE":
+    body = await req.json() if req.method == "PUT" else None
+    name, clients = req.path_params["name"], kv_get("clients", {})  # read after the body: no await until the write
+    if body is None:
         clients.pop(name, None)
     else:
-        body = await req.json()
-        chats = body["chats"]
-        if not (chats == "*" or isinstance(chats, list) and all(isinstance(c, str) for c in chats)) or len(body["token"]) < 32:
-            raise ValueError("chats: a list of chat ids or \"*\"; token: 32+ characters")
-        clients[name] = {"name": name, "token": hashlib.sha256(body["token"].encode()).hexdigest(), "chats": chats}
+        chats, token = body["chats"], body["token"]
+        chats_ok = chats == "*" or (isinstance(chats, list) and all(isinstance(c, str) for c in chats))
+        if not chats_ok or not isinstance(token, str) or len(token) < 32 or token == ADMIN_TOKEN:
+            raise ValueError("chats: a list of chat ids or \"*\"; token: 32+ characters, not the admin token")
+        # "token:" keeps its get_new_messages cursor apart from a Cloudflare client of the same name
+        clients[name] = {"name": f"token:{name}", "token": hashlib.sha256(token.encode()).hexdigest(), "chats": chats}
     kv_set("clients", clients)
     return {"ok": True}
 
