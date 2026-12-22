@@ -544,6 +544,7 @@ async def check_session():
         if expected_phone() and not me.startswith(expected_phone()):
             await waha("POST", f"/api/sessions/{SESSION}/stop")
             return await set_state("needs_human", f"linked to unexpected account {me}; session stopped")
+        kv_set("pairing_until", 0)  # linked: a later logout is noticed at once
         return await set_state("ok")
     if st == "STARTING" or (st == "SCAN_QR_CODE" and kv_get("pairing_until", 0) > time.time()):
         return
@@ -901,6 +902,9 @@ def admin(fn):
     return route
 
 
+pair_lock = asyncio.Lock()
+
+
 @mcp.custom_route("/admin/pair", methods=["POST"])
 @admin
 async def admin_pair(req):
@@ -908,11 +912,15 @@ async def admin_pair(req):
     phone = re.sub(r"\D", "", (await req.json())["phone"])
     if not 8 <= len(phone) <= 15:
         raise ValueError("phone: digits with the country code")
-    if EXPECTED_PHONE or state()["status"] not in ("needs_human", "starting", "pairing"):  # a fixed number, or a link that may still be alive
-        return JSONResponse({"error": "already linked or the number is fixed"}, status_code=409)
-    code = await asyncio.to_thread(request_code, phone)
-    kv_set("expected_phone", phone)
-    return {"code": code}
+    async with pair_lock:  # a retry or double tap waits, so the code already shown stays valid
+        if EXPECTED_PHONE or state()["status"] not in ("needs_human", "starting", "pairing"):  # fixed number, or maybe still linked
+            return JSONResponse({"error": "already linked or the number is fixed"}, status_code=409)
+        try:
+            code = await asyncio.to_thread(request_code, phone)
+        except Exception as e:  # WAHA's fault, not the caller's: 502
+            raise RuntimeError(f"WAHA: {e}") from e
+        kv_set("expected_phone", phone)
+        return {"code": code}
 
 
 @mcp.custom_route("/admin/status", methods=["GET"])
@@ -943,7 +951,10 @@ async def admin_client(req):
         if not chats_ok or not isinstance(token, str) or len(token) < 32 or token == ADMIN_TOKEN:
             raise ValueError("chats: a list of chat ids or \"*\"; token: 32+ characters, not the admin token")
         # "token:" keeps its get_new_messages cursor apart from a Cloudflare client of the same name
-        clients[name] = {"name": f"token:{name}", "token": hashlib.sha256(token.encode()).hexdigest(), "chats": chats}
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        if any(c["token"] == digest for n, c in clients.items() if n != name):
+            raise ValueError("token: already used by another client")
+        clients[name] = {"name": f"token:{name}", "token": digest, "chats": chats}
     kv_set("clients", clients)
     return {"ok": True}
 
@@ -982,7 +993,6 @@ def pair():
         for _ in range(150):
             s = http.get(f"/api/sessions/{SESSION}").json()
             if s.get("status") == "WORKING":
-                kv_set("pairing_until", 0)
                 return print(f"Linked: {(s.get('me') or {}).get('id')}")
             time.sleep(2)
         print("Not linked within 5 minutes; run pair again.")

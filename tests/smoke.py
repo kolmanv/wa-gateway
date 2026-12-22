@@ -380,6 +380,7 @@ call("Bearer " + T, "get_new_messages")
 ok(app.db.execute("SELECT seq FROM cursors WHERE client='personal'").fetchone() == before,
    "a token client named like a Cloudflare client keeps its own cursor")
 ok(H.put("/admin/clients/x", headers=A, json={"token": "a" * 40, "chats": []}).status_code == 400, "the admin token can't be a client token")
+ok(H.put("/admin/clients/dup", headers=A, json={"token": T, "chats": []}).status_code == 400, "one token, one client")
 H.delete("/admin/clients/personal", headers=A)
 app.request_code = lambda phone: "ABCD1234"
 app.kv_set("state", {"status": "ok", "detail": "", "since": time.time()})
@@ -398,3 +399,9 @@ app.waha = linked_other
 app.check_session = check_session_real
 asyncio.run(app.check_session())
 ok(app.state()["status"] == "needs_human" and stops, "a link to another number than the paired one is stopped")
+
+# without ADMIN_TOKEN (existing deployments): no /admin, and token clients are ignored
+H.put("/admin/clients/fin", headers=A, json={"token": T, "chats": "*"})
+app.ADMIN_TOKEN = ""
+ok(H.get("/admin/status", headers=A).status_code == 404, "no ADMIN_TOKEN: /admin is off")
+ok(call("Bearer " + T, "list_chats").startswith("ERROR"), "no ADMIN_TOKEN: token clients are refused")

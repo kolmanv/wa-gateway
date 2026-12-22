@@ -18,6 +18,6 @@ RUN f=/app/node_modules/whatsapp-web.js/src/util/Injected/Utils.js \
 # scripts/pin-webversion.sh and the mount in docker-compose.yml do the same.
 ARG WA_WEB_VERSION=
 ARG WA_WEB_SHA256=
-RUN [ -z "$WA_WEB_VERSION" ] || node -e "const [url, out, sum] = process.argv.slice(1); fetch(url).then(r => r.ok ? r.text() : Promise.reject(r.status)).then(t => { \
+RUN [ -z "$WA_WEB_VERSION" ] || node -e "const [url, out, sum] = process.argv.slice(1); fetch(url).then(r => r.ok ? r.arrayBuffer() : Promise.reject(r.status)).then(b => { const t = Buffer.from(b); \
       if (require('crypto').createHash('sha256').update(t).digest('hex') !== sum) throw new Error('WhatsApp Web page checksum mismatch'); require('fs').writeFileSync(out, t); })" \
       "https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/$WA_WEB_VERSION.html" "/app/dist/core/engines/webjs/$WA_WEB_VERSION.html" "$WA_WEB_SHA256"
