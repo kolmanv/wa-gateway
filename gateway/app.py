@@ -2,6 +2,9 @@
 
 Run:  python app.py          serve (webhook + MCP + watchdog)
       python app.py pair     link WhatsApp by 8-digit pairing code (EXPECTED_PHONE)
+
+Clients sign in with a Cloudflare Access token (clients.json), or, behind a keeper (tachles v2), with a token the
+keeper set via /admin (ADMIN_TOKEN; off when unset).
 """
 
 import asyncio
@@ -32,7 +35,7 @@ from pypdf import PdfReader
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import BlobResourceContents, EmbeddedResource
 from starlette.requests import Request
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("wa-gateway")
@@ -43,7 +46,8 @@ env = os.environ.get
 SESSION = "default"
 WAHA = dict(base_url=env("WAHA_URL", "http://waha:3000"), headers={"X-Api-Key": env("WAHA_API_KEY", "")}, timeout=30)
 HMAC_KEY = env("WEBHOOK_HMAC_KEY", "").encode()
-EXPECTED_PHONE = env("EXPECTED_PHONE", "")  # digits only, e.g. 15551234567
+EXPECTED_PHONE = env("EXPECTED_PHONE", "")  # digits only, e.g. 15551234567; or set by /admin/pair
+ADMIN_TOKEN = env("ADMIN_TOKEN", "")  # the keeper's: linking, chat list, client scopes, status; /admin is off when unset
 MAX_RESTARTS = int(env("MAX_RESTARTS_PER_DAY", "3"))
 LOOP_EVENTS, LOOP_SECONDS = 20, 120  # this many session.status events in this window = WAHA restart loop
 status_events: list[float] = []
@@ -535,7 +539,7 @@ async def check_session():
 
     st, me = s.get("status"), (s.get("me") or {}).get("id", "")
     if st == "WORKING":
-        if EXPECTED_PHONE and not me.startswith(EXPECTED_PHONE):
+        if expected_phone() and not me.startswith(expected_phone()):
             await waha("POST", f"/api/sessions/{SESSION}/stop")
             return await set_state("needs_human", f"linked to unexpected account {me}; session stopped")
         return await set_state("ok")
@@ -583,8 +587,19 @@ mcp = MCPServer("wa-gateway", instructions=(
 jwks = jwt.PyJWKClient(f"https://{CF_TEAM}/cdn-cgi/access/certs", cache_keys=True) if CF_TEAM else None
 
 
+def expected_phone():
+    return EXPECTED_PHONE or kv_get("expected_phone", "")
+
+
 def client_of(ctx: Context) -> dict:
-    token = (ctx.headers or {}).get("cf-access-jwt-assertion")
+    headers = ctx.headers or {}
+    if bearer := headers.get("authorization", "").removeprefix("Bearer ").strip():  # a client the keeper set up
+        digest = hashlib.sha256(bearer.encode()).hexdigest()
+        for client in kv_get("clients", {}).values():
+            if hmac.compare_digest(client["token"], digest):
+                return client
+        raise PermissionError("unknown client")
+    token = headers.get("cf-access-jwt-assertion")
     if not (token and jwks):
         raise PermissionError("missing Cloudflare Access token")
     claims = jwt.decode(token, jwks.get_signing_key_from_jwt(token).key, algorithms=["RS256"],
@@ -870,10 +885,65 @@ async def webhook(req: Request) -> Response:
     return Response(status_code=200)
 
 
+# --- admin, for a keeper (tachles v2): linking, chat list, client scopes, status ---------------------
+
+def admin(fn):
+    async def route(req: Request) -> Response:
+        if not ADMIN_TOKEN or not hmac.compare_digest(req.headers.get("authorization", ""), f"Bearer {ADMIN_TOKEN}"):
+            return Response(status_code=404)
+        try:
+            return JSONResponse(await fn(req))
+        except (KeyError, ValueError, TypeError, json.JSONDecodeError) as e:
+            return Response(f"bad request: {e}", status_code=400)
+    return route
+
+
+@mcp.custom_route("/admin/pair", methods=["POST"])
+@admin
+async def admin_pair(req):
+    """{phone} -> {code}: the owner types it in WhatsApp > Linked devices; /admin/status says when it's linked."""
+    phone = re.sub(r"\D", "", (await req.json())["phone"])
+    if not 8 <= len(phone) <= 15:
+        raise ValueError("phone: digits with the country code")
+    kv_set("expected_phone", phone)
+    return {"code": await asyncio.to_thread(request_code, phone)}
+
+
+@mcp.custom_route("/admin/status", methods=["GET"])
+@admin
+async def admin_status(req):
+    return {**state(), "phone": expected_phone()}
+
+
+@mcp.custom_route("/admin/chats", methods=["GET"])
+@admin
+async def admin_chats(req):
+    """Every chat, newest first: the keeper shows them as checkboxes."""
+    return [dict(r) for r in db.execute("SELECT c.id, c.name, MAX(m.ts) AS last FROM chats c "
+                                        "LEFT JOIN messages m ON m.chat_id = c.id GROUP BY c.id ORDER BY last DESC")]
+
+
+@mcp.custom_route("/admin/clients/{name}", methods=["PUT", "DELETE"])
+@admin
+async def admin_client(req):
+    """PUT {token, chats: [...] | "*"} sets a client's token and scope; DELETE removes it (stop sharing)."""
+    name, clients = req.path_params["name"], kv_get("clients", {})
+    if req.method == "DELETE":
+        clients.pop(name, None)
+    else:
+        body = await req.json()
+        chats = body["chats"]
+        if not (chats == "*" or isinstance(chats, list) and all(isinstance(c, str) for c in chats)) or len(body["token"]) < 32:
+            raise ValueError("chats: a list of chat ids or \"*\"; token: 32+ characters")
+        clients[name] = {"name": name, "token": hashlib.sha256(body["token"].encode()).hexdigest(), "chats": chats}
+    kv_set("clients", clients)
+    return {"ok": True}
+
+
 # --- entry points -------------------------------------------------------------
 
-def pair():
-    """Start the session and print an 8-digit code to enter in WhatsApp > Linked devices."""
+def request_code(phone):
+    """Start the session and return an 8-digit code to enter in WhatsApp > Linked devices."""
     with httpx2.Client(**WAHA) as http:
         for method, path, body in [("POST", "/api/sessions", {"name": SESSION, "start": True}),
                                    ("POST", f"/api/sessions/{SESSION}/start", None)]:
@@ -888,7 +958,13 @@ def pair():
                 break
             time.sleep(2)
         guard("POST", "/api/default/auth/request-code")
-        code = http.post(f"/api/{SESSION}/auth/request-code", json={"phoneNumber": EXPECTED_PHONE}).json()["code"]
+        return http.post(f"/api/{SESSION}/auth/request-code", json={"phoneNumber": phone}).json()["code"]
+
+
+def pair():
+    """CLI: print the code, then wait until WhatsApp is linked."""
+    code = request_code(EXPECTED_PHONE)
+    with httpx2.Client(**WAHA) as http:
         print(f"\nOn your phone: WhatsApp > Linked devices > Link a device > Link with phone number\n"
               f"Enter code:  {code}\n", flush=True)
         for _ in range(150):

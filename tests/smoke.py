@@ -3,7 +3,7 @@
 """
 import asyncio, hashlib, hmac, json, os, threading, time
 os.environ.update(DB_PATH="/tmp/t.db", MEDIA_FILE="/tmp/media.json", MEDIA_DIR="/tmp/media", CLIENTS_FILE="/tmp/clients.json", CF_TEAM_DOMAIN="test.cloudflareaccess.com",
-                  CF_AUD="aud1", PUBLIC_HOST="wa.test", WEBHOOK_HMAC_KEY="k", NOTIFY_BACKENDS="")
+                  CF_AUD="aud1", PUBLIC_HOST="wa.test", WEBHOOK_HMAC_KEY="k", NOTIFY_BACKENDS="", ADMIN_TOKEN="a" * 40)
 json.dump({"pid.access": {"name": "personal", "chats": "*"},
            "oid.access": {"name": "org", "chats": ["g1@g.us"]},
            "mid.access": {"name": "monitor", "chats": []}}, open("/tmp/clients.json", "w"))
@@ -39,7 +39,8 @@ def hook(ev, payload, sig=None):
 def call(cid, tool, **args):
     h = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
          "MCP-Protocol-Version": "2025-06-18"}
-    if cid: h["Cf-Access-Jwt-Assertion"] = tok(cid) if cid != "badaud" else tok("pid.access", aud="other")
+    if cid and cid.startswith("Bearer "): h["Authorization"] = cid   # a client the keeper set up
+    elif cid: h["Cf-Access-Jwt-Assertion"] = tok(cid) if cid != "badaud" else tok("pid.access", aud="other")
     r = H.post("/mcp", headers=h, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                         "params": {"name": tool, "arguments": args}})
     res = r.json().get("result", r.json())
@@ -354,3 +355,23 @@ ok(app.state()["status"] == "needs_human" and "restart the waha container" in ap
    "WAHA restart loop detected: asks for a waha restart")
 hook("session.status", {"status": "WORKING"}); time.sleep(0.5)
 ok(not app.status_events and len(checks) == app.LOOP_EVENTS, "WORKING clears the loop count and checks again")
+
+# --- admin, for a keeper (tachles v2): token clients, chat list, pairing ---
+A, T = {"Authorization": "Bearer " + "a" * 40}, "t" * 40
+ok(H.get("/admin/status").status_code == 404, "admin without the admin token -> 404")
+ok(H.get("/admin/status", headers={"Authorization": "Bearer wrong"}).status_code == 404, "admin with a wrong token -> 404")
+ok("status" in H.get("/admin/status", headers=A).json(), "admin status")
+ok({c["id"] for c in H.get("/admin/chats", headers=A).json()} >= {"x@c.us", "g1@g.us", "g2@g.us"}, "admin lists every chat")
+ok(H.put("/admin/clients/finance", headers=A, json={"token": T, "chats": ["g1@g.us"]}).status_code == 200, "client set")
+ok(H.put("/admin/clients/bad", headers=A, json={"token": "short", "chats": []}).status_code == 400, "short token refused")
+ok(H.put("/admin/clients/bad", headers=A, json={"token": T, "chats": "g1@g.us"}).status_code == 400, "chats must be a list or *")
+f = call("Bearer " + T, "list_chats")
+ok([c["chat_id"] for c in f["chats"]] == ["g1@g.us"], "token client sees only its chats")
+ok(call("Bearer " + "u" * 40, "list_chats").startswith("ERROR"), "unknown token refused")
+ok(call("Bearer " + "a" * 40, "list_chats").startswith("ERROR"), "the admin token is not a client")
+H.delete("/admin/clients/finance", headers=A)
+ok(call("Bearer " + T, "list_chats").startswith("ERROR"), "stop sharing revokes at once")
+app.request_code = lambda phone: "ABCD1234"
+r = H.post("/admin/pair", headers=A, json={"phone": "+1 555 123 4567"})
+ok(r.json()["code"] == "ABCD1234" and app.expected_phone() == "15551234567", "pair returns the code and keeps the phone")
+ok(H.post("/admin/pair", headers=A, json={"phone": "12"}).status_code == 400, "bad phone refused")
