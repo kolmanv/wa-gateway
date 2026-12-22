@@ -596,7 +596,7 @@ def expected_phone():
 def client_of(ctx: Context) -> dict:
     headers = ctx.headers or {}
     token, auth = headers.get("cf-access-jwt-assertion"), headers.get("authorization", "")
-    if not token and auth.startswith("Bearer "):  # a client the keeper set up (Cloudflare clients are checked first)
+    if ADMIN_TOKEN and not token and auth.startswith("Bearer "):  # a client the keeper set up (Cloudflare first)
         digest = hashlib.sha256(auth.removeprefix("Bearer ").strip().encode()).hexdigest()
         client = next((c for c in kv_get("clients", {}).values() if hmac.compare_digest(c["token"], digest)), None)
     else:
@@ -893,7 +893,7 @@ def admin(fn):
             return Response(status_code=404)
         try:
             return r if isinstance(r := await fn(req), Response) else JSONResponse(r)
-        except (KeyError, ValueError, TypeError, json.JSONDecodeError) as e:
+        except (KeyError, ValueError, TypeError) as e:
             return Response(f"bad request: {e}", status_code=400)
         except Exception as e:  # WAHA and the like: not the caller's fault
             log.warning("admin %s: %s", req.url.path, e)
@@ -908,7 +908,7 @@ async def admin_pair(req):
     phone = re.sub(r"\D", "", (await req.json())["phone"])
     if not 8 <= len(phone) <= 15:
         raise ValueError("phone: digits with the country code")
-    if EXPECTED_PHONE or state()["status"] == "ok":  # a set number, or a live link: unlink first, never replace it here
+    if EXPECTED_PHONE or state()["status"] not in ("needs_human", "starting", "pairing"):  # a fixed number, or a link that may still be alive
         return JSONResponse({"error": "already linked or the number is fixed"}, status_code=409)
     code = await asyncio.to_thread(request_code, phone)
     kv_set("expected_phone", phone)
@@ -966,7 +966,11 @@ def request_code(phone):
                 break
             time.sleep(2)
         guard("POST", "/api/default/auth/request-code")
-        return http.post(f"/api/{SESSION}/auth/request-code", json={"phoneNumber": phone}).json()["code"]
+        r = http.post(f"/api/{SESSION}/auth/request-code", json={"phoneNumber": phone})
+        r.raise_for_status()
+        if not (code := r.json().get("code")):
+            raise RuntimeError(f"WAHA gave no code: {r.text[:200]}")
+        return code
 
 
 def pair():

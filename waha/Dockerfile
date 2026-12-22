@@ -12,9 +12,12 @@ RUN f=/app/node_modules/whatsapp-web.js/src/util/Injected/Utils.js \
  && node -e "const fs=require('fs'),f=process.argv[1];let s=fs.readFileSync(f,'utf8');const o='await msg.downloadMedia({\n            downloadEvenIfExpensive: true,\n            rmrReason: 1,\n            isUserInitiated: true,\n        });';if(!s.includes(o))process.exit(1);fs.writeFileSync(f,s.replace(o,'await Promise.race([msg.downloadMedia({downloadEvenIfExpensive:true,rmrReason:1,isUserInitiated:true}),new Promise(r=>setTimeout(r,25000))]);'));" "$f" \
  && grep -q 'Promise.race(\[msg.downloadMedia' "$f"
 # Optional: pin the WhatsApp Web build into the image (no host script or mounted file), e.g. for tachles v2:
-#   docker build --build-arg WA_WEB_VERSION=2.3000.x waha
+#   docker build --build-arg WA_WEB_VERSION=2.3000.x --build-arg WA_WEB_SHA256=<sha256 of that page> waha
+# The page runs inside the logged-in session, so it must match the checksum.
 # Then run it with WAHA_WEBJS_CACHE_TYPE=local and WAHA_WEBJS_WEB_VERSION=<the same version>. Without it,
 # scripts/pin-webversion.sh and the mount in docker-compose.yml do the same.
 ARG WA_WEB_VERSION=
-RUN [ -z "$WA_WEB_VERSION" ] || node -e "fetch(process.argv[1]).then(r => r.ok ? r.text() : Promise.reject(r.status)).then(t => require('fs').writeFileSync(process.argv[2], t))" \
-      "https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/$WA_WEB_VERSION.html" "/app/dist/core/engines/webjs/$WA_WEB_VERSION.html"
+ARG WA_WEB_SHA256=
+RUN [ -z "$WA_WEB_VERSION" ] || node -e "const [url, out, sum] = process.argv.slice(1); fetch(url).then(r => r.ok ? r.text() : Promise.reject(r.status)).then(t => { \
+      if (require('crypto').createHash('sha256').update(t).digest('hex') !== sum) throw new Error('WhatsApp Web page checksum mismatch'); require('fs').writeFileSync(out, t); })" \
+      "https://raw.githubusercontent.com/wppconnect-team/wa-version/main/html/$WA_WEB_VERSION.html" "/app/dist/core/engines/webjs/$WA_WEB_VERSION.html" "$WA_WEB_SHA256"

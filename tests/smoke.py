@@ -36,12 +36,12 @@ def hook(ev, payload, sig=None):
     s = sig or hmac.new(b"k", b, hashlib.sha512).hexdigest()
     return H.post("/webhook", content=b, headers={"x-webhook-hmac": s, "content-type": "application/json"}).status_code
 
-def call(cid, tool, **args):
+def call(cid, tool, auth=None, **args):
     h = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
          "MCP-Protocol-Version": "2025-06-18"}
     if cid and cid.startswith("Bearer "): h["Authorization"] = cid   # a client the keeper set up
-    elif cid and "|" in cid: h["Cf-Access-Jwt-Assertion"], h["Authorization"] = tok(cid.split("|")[0]), cid.split("|")[1]
     elif cid: h["Cf-Access-Jwt-Assertion"] = tok(cid) if cid != "badaud" else tok("pid.access", aud="other")
+    if auth: h["Authorization"] = auth
     r = H.post("/mcp", headers=h, json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                                         "params": {"name": tool, "arguments": args}})
     res = r.json().get("result", r.json())
@@ -343,6 +343,7 @@ ok(app.auto_paused() is not None, "a timed-out request_media also pauses downloa
 app.waha = fake_waha
 app.kv_set("media_pause", None)
 
+check_session_real = app.check_session
 # --- WAHA restart loop: many session.status events in a short time ask for a waha restart ---
 checks = []
 async def no_check(): checks.append(1)
@@ -372,7 +373,7 @@ ok(call("Bearer " + "u" * 40, "list_chats").startswith("ERROR"), "unknown token 
 ok(call("Bearer " + "a" * 40, "list_chats").startswith("ERROR"), "the admin token is not a client")
 H.delete("/admin/clients/finance", headers=A)
 ok(call("Bearer " + T, "list_chats").startswith("ERROR"), "stop sharing revokes at once")
-ok(not str(call("pid.access|Basic xyz", "list_chats")).startswith("ERROR"), "a Cloudflare client still works with another Authorization header")
+ok(not str(call("pid.access", "list_chats", auth="Basic xyz")).startswith("ERROR"), "a Cloudflare client still works with another Authorization header")
 H.put("/admin/clients/personal", headers=A, json={"token": T, "chats": "*"})
 before = app.db.execute("SELECT seq FROM cursors WHERE client='personal'").fetchone()
 call("Bearer " + T, "get_new_messages")
@@ -387,3 +388,13 @@ app.kv_set("state", {"status": "needs_human", "detail": "logged out", "since": t
 r = H.post("/admin/pair", headers=A, json={"phone": "+1 555 123 4567"})
 ok(r.json()["code"] == "ABCD1234" and app.expected_phone() == "15551234567", "pair returns the code and keeps the phone")
 ok(H.post("/admin/pair", headers=A, json={"phone": "12"}).status_code == 400, "bad phone refused")
+
+# the watchdog stops a link to another number than the one /admin/pair was given
+stops = []
+async def linked_other(method, path, raw=False, **kw):
+    if path.endswith("/stop"): stops.append(path)
+    return {"status": "WORKING", "me": {"id": "19998887777@c.us"}}
+app.waha = linked_other
+app.check_session = check_session_real
+asyncio.run(app.check_session())
+ok(app.state()["status"] == "needs_human" and stops, "a link to another number than the paired one is stopped")
