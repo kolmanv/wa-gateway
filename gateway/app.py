@@ -9,7 +9,6 @@ keeper set via /admin (ADMIN_TOKEN; off when unset).
 
 import asyncio
 import base64
-import contextlib
 import hashlib
 import hmac
 import io
@@ -57,7 +56,7 @@ status_events: list[float] = []
 CF_TEAM, CF_AUD = env("CF_TEAM_DOMAIN", ""), env("CF_AUD", "")
 # {"<Cloudflare service token client id>": {"name": "org", "chats": ["...@g.us"] | "*"}}
 CLIENTS_FILE = env("CLIENTS_FILE", "/app/clients.json")
-CLIENTS = json.load(open(CLIENTS_FILE)) if os.path.isfile(CLIENTS_FILE) or not ADMIN_TOKEN else {}  # none needed behind a keeper
+CLIENTS = json.load(open(CLIENTS_FILE)) if os.path.isfile(CLIENTS_FILE) or CF_TEAM or not ADMIN_TOKEN else {}  # none needed behind a keeper
 # Media saved on arrival. Anything else (other types, skipped chats, too large) is fetched only on request.
 # skip_chats: {"<chat id>": "*" | ["image", ...]}; types are WhatsApp's: ptt (voice note), audio, image, document,
 # video, sticker. Delays look human: one download at a time, a random pause first, a cap per hour.
@@ -942,8 +941,12 @@ async def admin_pair(req):
 @mcp.custom_route("/admin/status", methods=["GET"])
 @admin
 async def admin_status(req):
-    with contextlib.suppress(Exception):  # now, not the watchdog's last check (up to a minute old, e.g. right after a restart)
+    try:  # now, not the watchdog's last check (up to a minute old, e.g. right after a restart)
         await asyncio.wait_for(asyncio.shield(check_session()), 10)  # a slow check finishes on its own: no lost alert
+    except TimeoutError:
+        pass
+    except Exception:
+        log.exception("admin status check")
     return {**state(), "phone": expected_phone()}
 
 
