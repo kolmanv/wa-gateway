@@ -55,7 +55,7 @@ LOOP_EVENTS, LOOP_SECONDS = 20, 120  # this many session.status events in this w
 status_events: list[float] = []
 CF_TEAM, CF_AUD = env("CF_TEAM_DOMAIN", ""), env("CF_AUD", "")
 # {"<Cloudflare service token client id>": {"name": "org", "chats": ["...@g.us"] | "*"}}
-CLIENTS = json.load(open(env("CLIENTS_FILE", "/app/clients.json")))
+CLIENTS = json.load(open(f)) if os.path.exists(f := env("CLIENTS_FILE", "/app/clients.json")) else {}  # none behind a keeper
 # Media saved on arrival. Anything else (other types, skipped chats, too large) is fetched only on request.
 # skip_chats: {"<chat id>": "*" | ["image", ...]}; types are WhatsApp's: ptt (voice note), audio, image, document,
 # video, sticker. Delays look human: one download at a time, a random pause first, a cap per hour.
