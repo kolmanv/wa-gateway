@@ -415,6 +415,10 @@ app.waha = linked_other
 app.check_session = check_session_real
 asyncio.run(app.check_session())
 ok(app.state()["status"] == "needs_human" and stops, "a link to another number than the paired one is stopped")
+async def linked_ok(method, path, raw=False, **kw): return {"status": "WORKING", "me": {"id": app.expected_phone() + "@c.us"}}
+app.waha = linked_ok
+app.kv_set("state", {"status": "degraded", "detail": "", "since": time.time()})
+ok(H.get("/admin/status", headers=A).json()["status"] == "ok", "admin status checks WAHA now, not the last minute's state")
 
 # without ADMIN_TOKEN (existing deployments): no /admin, and token clients are ignored
 H.put("/admin/clients/fin", headers=A, json={"token": T, "chats": "*"})
