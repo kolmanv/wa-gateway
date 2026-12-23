@@ -940,6 +940,7 @@ async def admin_pair(req):
 @mcp.custom_route("/admin/status", methods=["GET"])
 @admin
 async def admin_status(req):
+    await check_session()  # now, not the watchdog's last check (up to a minute old, e.g. right after a restart)
     return {**state(), "phone": expected_phone()}
 
 
