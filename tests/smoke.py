@@ -386,7 +386,7 @@ H.delete("/admin/clients/personal", headers=A)
 ok(call("badaud", "list_chats", auth="Bearer " + T).startswith("ERROR"), "a bad Cloudflare token never falls back to the bearer token")
 async def unlinked(method, path, raw=False, **kw): return {"status": "STOPPED"}
 app.waha = unlinked
-app.request_code = lambda phone: (app.kv_set("pairing_until", time.time() + 600), "ABCD1234")[1]   # like the real one
+app.request_code = lambda phone: (app.kv_set("pairing_until", time.time() + 600), app.kv_set("state", {"status": "pairing", "detail": "", "since": time.time()}), "ABCD1234")[2]   # like the real one
 app.kv_set("state", {"status": "ok", "detail": "", "since": time.time()})
 ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).status_code == 409, "no pairing over a live link")
 app.kv_set("state", {"status": "needs_human", "detail": "logged out", "since": time.time()})
@@ -395,6 +395,8 @@ ok(r.json()["code"] == "ABCD1234" and app.expected_phone() == "15551234567", "pa
 ok(H.post("/admin/pair", headers=A, json={"phone": "12"}).status_code == 400, "bad phone refused")
 app.request_code = lambda phone: "ZZZZ0000"
 ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).json()["code"] == "ABCD1234", "a retry gets the same code")
+app.kv_set("state", {"status": "needs_human", "detail": "logged out", "since": time.time()})
+ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).json()["code"] == "ZZZZ0000", "logged out again within the minute: a new code")
 app.kv_set("pair_code", {**app.kv_get("pair_code"), "at": time.time() - 61})
 ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).json()["code"] == "ZZZZ0000", "a minute later: a new code")
 app.kv_set("pair_code", {})   # past the retry window

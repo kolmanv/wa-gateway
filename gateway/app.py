@@ -562,7 +562,7 @@ async def check_session():
     restarts = [t for t in kv_get("restarts", []) if t > time.time() - 86400]
     if len(restarts) >= MAX_RESTARTS:
         return await set_state("needs_human", f"session {st}, {len(restarts)} restarts in 24h; stopped retrying")
-    if restarts and time.time() - restarts[-1] < 60 * 5 ** (len(restarts) - 1):  # 1, 5, 25 min: a logout shows on the next start
+    if restarts and time.time() - restarts[-1] < 60 * 5 ** (len(restarts) - 1):  # at once, then 1, 5 min: a logout shows on the next start
         return
     kv_set("restarts", restarts + [time.time()])
     await set_state("degraded", f"session {st}; restart {len(restarts) + 1}/{MAX_RESTARTS}")
@@ -926,7 +926,7 @@ async def pair_phone(phone):
         raise ValueError("phone: digits with the country code")
     async with pair_lock:
         last = kv_get("pair_code", {})
-        if last.get("phone") == phone and time.time() - last.get("at", 0) < 60:  # a quick retry: the code shown stays valid
+        if last.get("phone") == phone and time.time() - last.get("at", 0) < 60 and state()["status"] == "pairing":  # a quick retry while it waits for that code
             return {"code": last["code"]}
         try:
             linked = (await waha("GET", f"/api/sessions/{SESSION}")).get("status") == "WORKING"
