@@ -562,7 +562,7 @@ async def check_session():
     restarts = [t for t in kv_get("restarts", []) if t > time.time() - 86400]
     if len(restarts) >= MAX_RESTARTS:
         return await set_state("needs_human", f"session {st}, {len(restarts)} restarts in 24h; stopped retrying")
-    if restarts and time.time() - restarts[-1] < 300 * 3 ** (len(restarts) - 1):  # 5, 15, 45 min
+    if restarts and time.time() - restarts[-1] < 60 * 5 ** (len(restarts) - 1):  # 1, 5, 25 min: a logout shows on the next start
         return
     kv_set("restarts", restarts + [time.time()])
     await set_state("degraded", f"session {st}; restart {len(restarts) + 1}/{MAX_RESTARTS}")
