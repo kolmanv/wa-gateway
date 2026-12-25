@@ -407,7 +407,7 @@ ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).status_code =
    "a failed pairing is a 502 and shows the real state")
 
 # the owner's actions (keeper features): the assistant's token from the start, Status, Link with phone, Choose chats
-ok(H.get("/admin/features", headers=A).json() == {"features": []}, "no assistant token: no actions")
+ok([f["name"] for f in H.get("/admin/features", headers=A).json()["features"]] == ["status", "link"], "no assistant token: Status and Link only")
 app.ASSISTANT, S = "s" * 40, "Bearer " + "s" * 40
 app.set_assistant(app.assistant_chats())
 ok([f["name"] for f in H.get("/admin/features", headers=A).json()["features"]] == ["status", "link", "chats"], "three actions")
@@ -415,6 +415,8 @@ ok({c["chat_id"] for c in call(S, "list_chats")["chats"]} >= {"x@c.us", "g1@g.us
 app.kv_set("state", {"status": "needs_human", "detail": "logged out", "since": time.time()})
 r = H.get("/admin/state", headers=A).json()["next"]
 ok(r["text"] == "Not linked yet (logged out)." and r["action"]["name"] == "link", "Status, not linked: why, and on to linking")
+app.kv_set("state", {"status": "needs_human", "detail": "no WhatsApp session yet: run `python app.py pair`", "since": time.time()})
+ok(H.get("/admin/state", headers=A).json()["next"]["text"] == "Not linked yet (no WhatsApp session yet).", "Status: no shell command shown to the owner")
 app.kv_set("pair_code", {}); app.request_code = lambda phone: "LINK0001"
 ok("Enter: LINK0001" in H.post("/admin/link", headers=A, json={"phone": "+15551234567"}).json()["next"]["text"], "Link with phone gives the code")
 app.kv_set("state", {"status": "pairing", "detail": "pairing in progress", "since": time.time()}); app.kv_set("pairing_until", time.time() + 600)  # as request_code leaves it
@@ -426,6 +428,8 @@ r = H.post("/admin/link", headers=A, json={}).json()["next"]
 ok("didn't work" in r["text"] and r["action"]["name"] == "link", "no number: asked again")
 r = H.post("/admin/link", headers=A, json={"phone": "12"}).json()["next"]
 ok("didn't work" in r["text"] and r["action"]["name"] == "link", "a bad number: asked again")
+r = H.post("/admin/link", headers=A, json={"phone": 15551234567}).json()["next"]
+ok("didn't work" in r["text"] and r["action"]["name"] == "link", "a number not as text: asked again")
 app.kv_set("pair_code", {}); app.request_code = fails
 r = H.post("/admin/link", headers=A, json={"phone": "15551234567"})
 ok(r.status_code == 502 and "didn't answer" in r.json()["error"], "WhatsApp not answering: said in words")

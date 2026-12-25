@@ -1031,7 +1031,7 @@ def reads():
 @mcp.custom_route("/admin/features", methods=["GET"])
 @admin
 async def admin_features(req):
-    return {"features": FEATURES if ASSISTANT else []}
+    return {"features": FEATURES if ASSISTANT else FEATURES[:2]}
 
 
 @mcp.custom_route("/admin/state", methods=["GET"])
@@ -1047,7 +1047,7 @@ async def admin_state(req):
     if s["status"] == "pairing" and kv_get("pairing_until", 0) > time.time():  # a code is out: a new one would replace it
         return {"next": {"text": "Not linked yet: enter the code on your phone, then tap Status."}}
     if s["status"] in ("needs_human", "pairing"):  # pairing: the code lapsed
-        why = s["detail"] if s["status"] == "needs_human" else "the code lapsed"
+        why = s["detail"].split(": run ")[0] if s["status"] == "needs_human" else "the code lapsed"
         return {"next": {"text": f"Not linked yet{f' ({why})' if why else ''}.", "action": LINK}}
     return {"next": {"text": f"Not ready ({s['status']}): tap Status again in a minute."}}
 
@@ -1057,7 +1057,7 @@ async def admin_state(req):
 async def admin_link(req):
     try:
         r = await pair_phone((await req.json())["phone"])
-    except (KeyError, ValueError):  # ask again
+    except (KeyError, TypeError, ValueError):  # ask again
         return {"next": {"text": "That number didn't work.", "action": LINK}}
     except Exception as e:
         log.warning("link: %s", e)
