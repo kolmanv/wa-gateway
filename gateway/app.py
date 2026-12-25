@@ -1048,7 +1048,7 @@ async def admin_state(req):
         return {"next": {"text": "Not linked yet: enter the code on your phone, then tap Status."}}
     if s["status"] in ("needs_human", "pairing"):  # pairing: the code lapsed
         why = s["detail"].split(": run ")[0] if s["status"] == "needs_human" else "the code lapsed"
-        return {"next": {"text": f"Not linked yet{f' ({why})' if why else ''}.", "action": LINK}}
+        return {"next": {"text": f"Not linked yet{f' ({why})' if why else ''}.", **({} if EXPECTED_PHONE else {"action": LINK})}}  # set: linked by `app.py pair`
     return {"next": {"text": f"Not ready ({s['status']}): tap Status again in a minute."}}
 
 
@@ -1065,7 +1065,7 @@ async def admin_link(req):
     if isinstance(r, Response):  # 409, already in words
         return r
     return {"next": {"text": "On your phone: WhatsApp > Settings > Linked devices > Link a device > Link with phone number "
-                             f"instead. Enter: {r['code']}\nThen tap Status."}}
+                             f"instead. Enter: {r['code']}\nThen tap Status.", "action": FEATURES[0]}}
 
 
 @mcp.custom_route("/admin/chat-options", methods=["GET"])
