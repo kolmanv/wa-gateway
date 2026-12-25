@@ -1025,7 +1025,7 @@ def set_assistant(chats):
 
 
 def reads():
-    return "all chats" if (c := assistant_chats()) == "*" else f"{len(c)} chats"
+    return "all chats" if (c := assistant_chats()) == "*" else f"{len(c)} chat{'s' * (len(c) != 1)}"
 
 
 @mcp.custom_route("/admin/features", methods=["GET"])
@@ -1086,7 +1086,7 @@ async def admin_scope(req):
     return {"next": {"text": f"Your assistant may read {reads()}."}}
 
 
-if ADMIN_TOKEN and ASSISTANT:  # its token as the keeper gave it at start; the owner's pick of chats is kept
+if ASSISTANT:  # its token as the keeper gave it at start; the owner's pick of chats is kept
     set_assistant(assistant_chats())
 
 
