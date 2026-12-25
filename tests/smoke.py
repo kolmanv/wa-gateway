@@ -417,8 +417,12 @@ r = H.get("/admin/state", headers=A).json()["next"]
 ok(r["text"] == "Not linked yet." and r["action"]["name"] == "link", "Status, not linked: on to linking")
 app.kv_set("pair_code", {}); app.request_code = lambda phone: "LINK0001"
 ok("Enter: LINK0001" in H.post("/admin/link", headers=A, json={"phone": "+15551234567"}).json()["next"]["text"], "Link with phone gives the code")
-r = H.post("/admin/link", headers=A, json={"phone": "12"})
-ok(r.status_code == 400 and "didn't work" in r.json()["error"], "a bad number: said in words")
+r = H.post("/admin/link", headers=A, json={"phone": "12"}).json()["next"]
+ok("didn't work" in r["text"] and r["action"]["name"] == "link", "a bad number: asked again")
+app.kv_set("pair_code", {}); app.request_code = fails
+r = H.post("/admin/link", headers=A, json={"phone": "15551234567"})
+ok(r.status_code == 502 and "didn't answer" in r.json()["error"], "WhatsApp not answering: said in words")
+app.kv_set("state", {"status": "needs_human", "detail": "", "since": time.time()}); app.request_code = lambda phone: "LINK0001"
 app.kv_set("state", {"status": "ok", "detail": "", "since": time.time()})
 app.kv_set("pair_code", {})  # past the quick-retry window
 ok(H.post("/admin/link", headers=A, json={"phone": "15551234567"}).status_code == 409, "no linking over a live link")

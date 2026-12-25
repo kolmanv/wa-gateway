@@ -983,8 +983,7 @@ async def admin_client(req):
         clients.pop(name, None)
     else:
         chats, token = body["chats"], body["token"]
-        chats_ok = chats == "*" or (isinstance(chats, list) and all(isinstance(c, str) for c in chats))
-        if not chats_ok or not isinstance(token, str) or len(token) < 32 or token == ADMIN_TOKEN:
+        if not chats_ok(chats) or not isinstance(token, str) or len(token) < 32 or token == ADMIN_TOKEN:
             raise ValueError("chats: a list of chat ids or \"*\"; token: 32+ characters, not the admin token")
         # "token:" keeps its get_new_messages cursor apart from a Cloudflare client of the same name
         digest = token_digest(token)
@@ -1008,11 +1007,17 @@ FEATURES = [
 ]
 
 
+def chats_ok(c):
+    return c == "*" or isinstance(c, list) and all(isinstance(x, str) for x in c)
+
+
 def assistant_chats():
     return kv_get("clients", {}).get("assistant", {}).get("chats", "*")
 
 
 def set_assistant(chats):
+    if not ASSISTANT:
+        raise ValueError("no assistant token")
     clients = kv_get("clients", {})
     clients["assistant"] = {"name": "token:assistant", "token": token_digest(ASSISTANT), "chats": chats}
     kv_set("clients", clients)
@@ -1031,13 +1036,13 @@ async def admin_features(req):
 @mcp.custom_route("/admin/state", methods=["GET"])
 @admin
 async def admin_state(req):
-    """Status in words; not linked: straight on to linking. Right after a start it waits up to a minute to know."""
-    for _ in range(12):
-        if (s := await status_now())["status"] != "starting":
-            break
+    """Status in words; not linked: straight on to linking. Right after a start (WAHA not up yet) it waits for a clear
+    answer, within the keeper's time for an action."""
+    end = time.time() + 90
+    while (s := await status_now())["status"] not in ("ok", "needs_human", "pairing") and time.time() < end:
         await asyncio.sleep(5)
     if s["status"] == "ok":
-        return {"next": {"text": f"Linked to +{s['phone']}. Your assistant reads {reads()}."}}
+        return {"next": {"text": f"Linked{' to +' + s['phone'] if s['phone'] else ''}. Your assistant reads {reads()}."}}
     if s["status"] in ("needs_human", "pairing"):  # pairing: a code given earlier may have lapsed
         return {"next": {"text": "Not linked yet.", "action": FEATURES[1]}}
     return {"next": {"text": f"Not ready ({s['status']}): tap Status again in a minute."}}
@@ -1048,10 +1053,13 @@ async def admin_state(req):
 async def admin_link(req):
     try:
         r = await pair_phone((await req.json())["phone"])
-    except ValueError as e:
-        return JSONResponse({"error": f"That number didn't work ({e})."}, status_code=400)
-    if isinstance(r, Response):
-        return JSONResponse({"error": "Can't link now: it is linked already, or still starting. Try again in a minute."}, status_code=409)
+    except ValueError:  # ask again
+        return {"next": {"text": "That number didn't work.", "action": FEATURES[1]}}
+    except Exception as e:
+        log.warning("link: %s", e)
+        return JSONResponse({"error": "WhatsApp didn't answer. Tap Status to try again."}, status_code=502)
+    if isinstance(r, Response):  # 409, already in words
+        return r
     return {"next": {"text": "On your phone: WhatsApp > Settings > Linked devices > Link a device > Link with phone number "
                              f"instead. Enter: {r['code']}\nThen tap Status."}}
 
@@ -1068,8 +1076,7 @@ async def admin_chat_options(req):
 @mcp.custom_route("/admin/scope", methods=["PUT"])
 @admin
 async def admin_scope(req):
-    chats = (await req.json())["chats"]
-    if not (chats == "*" or isinstance(chats, list) and all(isinstance(c, str) for c in chats)):
+    if not chats_ok(chats := (await req.json())["chats"]):
         raise ValueError("chats: a list of chat ids or \"*\"")
     set_assistant(chats)
     return {"next": {"text": f"Your assistant may read {reads()}."}}
