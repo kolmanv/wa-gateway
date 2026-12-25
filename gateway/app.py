@@ -996,11 +996,12 @@ async def admin_client(req):
 
 # --- the owner's actions, as buttons in the keeper (its features contract) ----------------------------
 
+LINK = {"name": "link", "title": "Link with phone", "method": "POST", "path": "/admin/link", "summary": "Link WhatsApp to this account",
+        "input": {"type": "object", "required": ["phone"], "properties": {"phone": {"type": "string",
+                  "description": "Your WhatsApp number with the country code, e.g. +44 7700 900123"}}}}
 FEATURES = [
     {"name": "status", "title": "Status", "method": "GET", "path": "/admin/state"},
-    {"name": "link", "title": "Link with phone", "method": "POST", "path": "/admin/link", "summary": "Link WhatsApp to this account",
-     "input": {"type": "object", "required": ["phone"], "properties": {"phone": {"type": "string",
-               "description": "Your WhatsApp number with the country code, e.g. +44 7700 900123"}}}},
+    LINK,
     {"name": "chats", "title": "Choose chats", "method": "PUT", "path": "/admin/scope", "summary": "Which chats your assistant reads",
      "input": {"type": "object", "required": ["chats"], "properties": {"chats": {
                "description": "Which chats may your assistant read", "x-options": "/admin/chat-options"}}}},
@@ -1043,8 +1044,11 @@ async def admin_state(req):
         await asyncio.sleep(5)
     if s["status"] == "ok":
         return {"next": {"text": f"Linked{' to +' + s['phone'] if s['phone'] else ''}. Your assistant reads {reads()}."}}
-    if s["status"] in ("needs_human", "pairing"):  # pairing: a code given earlier may have lapsed
-        return {"next": {"text": "Not linked yet.", "action": FEATURES[1]}}
+    if s["status"] == "pairing" and kv_get("pairing_until", 0) > time.time():  # a code is out: a new one would replace it
+        return {"next": {"text": "Not linked yet: enter the code on your phone, then tap Status."}}
+    if s["status"] in ("needs_human", "pairing"):  # pairing: the code lapsed
+        why = s["detail"] if s["status"] == "needs_human" else "the code lapsed"
+        return {"next": {"text": f"Not linked yet{f' ({why})' if why else ''}.", "action": LINK}}
     return {"next": {"text": f"Not ready ({s['status']}): tap Status again in a minute."}}
 
 
@@ -1053,8 +1057,8 @@ async def admin_state(req):
 async def admin_link(req):
     try:
         r = await pair_phone((await req.json())["phone"])
-    except ValueError:  # ask again
-        return {"next": {"text": "That number didn't work.", "action": FEATURES[1]}}
+    except (KeyError, ValueError):  # ask again
+        return {"next": {"text": "That number didn't work.", "action": LINK}}
     except Exception as e:
         log.warning("link: %s", e)
         return JSONResponse({"error": "WhatsApp didn't answer. Tap Status to try again."}, status_code=502)
