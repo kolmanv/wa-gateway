@@ -50,6 +50,9 @@ EXPECTED_PHONE = env("EXPECTED_PHONE", "")  # digits only, e.g. 15551234567; or 
 ADMIN_TOKEN = env("ADMIN_TOKEN", "")  # the keeper's: linking, chat list, client scopes, status; /admin is off when unset
 if ADMIN_TOKEN and len(ADMIN_TOKEN) < 32:
     sys.exit("ADMIN_TOKEN must be 32+ characters")
+ASSISTANT = env("ASSISTANT", "")  # the keeper's assistant token; it reads the chats the owner picks (Choose chats)
+if ASSISTANT and (len(ASSISTANT) < 32 or ASSISTANT == ADMIN_TOKEN):
+    sys.exit("ASSISTANT must be 32+ characters, not the admin token")
 MAX_RESTARTS = int(env("MAX_RESTARTS_PER_DAY", "3"))
 LOOP_EVENTS, LOOP_SECONDS = 20, 120  # this many session.status events in this window = WAHA restart loop
 status_events: list[float] = []
@@ -914,7 +917,11 @@ pair_lock = asyncio.Lock()
 @admin
 async def admin_pair(req):
     """{phone} -> {code}: the owner types it in WhatsApp > Linked devices; /admin/status says when it's linked."""
-    phone = re.sub(r"\D", "", (await req.json())["phone"])
+    return await pair_phone((await req.json())["phone"])
+
+
+async def pair_phone(phone):
+    phone = re.sub(r"\D", "", phone)
     if not 8 <= len(phone) <= 15:
         raise ValueError("phone: digits with the country code")
     async with pair_lock:
@@ -941,6 +948,10 @@ async def admin_pair(req):
 @mcp.custom_route("/admin/status", methods=["GET"])
 @admin
 async def admin_status(req):
+    return await status_now()
+
+
+async def status_now():
     try:  # now, not the watchdog's last check (up to a minute old, e.g. right after a restart)
         await asyncio.wait_for(asyncio.shield(check_session()), 10)  # a slow check finishes on its own: no lost alert
     except TimeoutError:
@@ -954,6 +965,10 @@ async def admin_status(req):
 @admin
 async def admin_chats(req):
     """Every chat, newest first: the keeper shows them as checkboxes."""
+    return chat_list()
+
+
+def chat_list():
     return [dict(r) for r in db.execute("SELECT c.id, c.name, MAX(m.ts) AS last FROM chats c "
                                         "LEFT JOIN messages m ON m.chat_id = c.id GROUP BY c.id ORDER BY last DESC")]
 
@@ -978,6 +993,90 @@ async def admin_client(req):
         clients[name] = {"name": f"token:{name}", "token": digest, "chats": chats}
     kv_set("clients", clients)
     return {"ok": True}
+
+
+# --- the owner's actions, as buttons in the keeper (its features contract) ----------------------------
+
+FEATURES = [
+    {"name": "status", "title": "Status", "method": "GET", "path": "/admin/state"},
+    {"name": "link", "title": "Link with phone", "method": "POST", "path": "/admin/link", "summary": "Link WhatsApp to this account",
+     "input": {"type": "object", "required": ["phone"], "properties": {"phone": {"type": "string",
+               "description": "Your WhatsApp number with the country code, e.g. +44 7700 900123"}}}},
+    {"name": "chats", "title": "Choose chats", "method": "PUT", "path": "/admin/scope", "summary": "Which chats your assistant reads",
+     "input": {"type": "object", "required": ["chats"], "properties": {"chats": {
+               "description": "Which chats may your assistant read", "x-options": "/admin/chat-options"}}}},
+]
+
+
+def assistant_chats():
+    return kv_get("clients", {}).get("assistant", {}).get("chats", "*")
+
+
+def set_assistant(chats):
+    clients = kv_get("clients", {})
+    clients["assistant"] = {"name": "token:assistant", "token": token_digest(ASSISTANT), "chats": chats}
+    kv_set("clients", clients)
+
+
+def reads():
+    return "all chats" if (c := assistant_chats()) == "*" else f"{len(c)} chats"
+
+
+@mcp.custom_route("/admin/features", methods=["GET"])
+@admin
+async def admin_features(req):
+    return {"features": FEATURES if ASSISTANT else []}
+
+
+@mcp.custom_route("/admin/state", methods=["GET"])
+@admin
+async def admin_state(req):
+    """Status in words; not linked: straight on to linking. Right after a start it waits up to a minute to know."""
+    for _ in range(12):
+        if (s := await status_now())["status"] != "starting":
+            break
+        await asyncio.sleep(5)
+    if s["status"] == "ok":
+        return {"next": {"text": f"Linked to +{s['phone']}. Your assistant reads {reads()}."}}
+    if s["status"] in ("needs_human", "pairing"):  # pairing: a code given earlier may have lapsed
+        return {"next": {"text": "Not linked yet.", "action": FEATURES[1]}}
+    return {"next": {"text": f"Not ready ({s['status']}): tap Status again in a minute."}}
+
+
+@mcp.custom_route("/admin/link", methods=["POST"])
+@admin
+async def admin_link(req):
+    try:
+        r = await pair_phone((await req.json())["phone"])
+    except ValueError as e:
+        return JSONResponse({"error": f"That number didn't work ({e})."}, status_code=400)
+    if isinstance(r, Response):
+        return JSONResponse({"error": "Can't link now: it is linked already, or still starting. Try again in a minute."}, status_code=409)
+    return {"next": {"text": "On your phone: WhatsApp > Settings > Linked devices > Link a device > Link with phone number "
+                             f"instead. Enter: {r['code']}\nThen tap Status."}}
+
+
+@mcp.custom_route("/admin/chat-options", methods=["GET"])
+@admin
+async def admin_chat_options(req):
+    """Every chat for the tick list, the allowed ones ticked; allowed but not seen yet: kept."""
+    had, cs = assistant_chats(), chat_list()
+    cs += [{"id": i} for i in set(had) - {c["id"] for c in cs}] if had != "*" else []
+    return [{**c, "on": had == "*" or c["id"] in had} for c in cs]
+
+
+@mcp.custom_route("/admin/scope", methods=["PUT"])
+@admin
+async def admin_scope(req):
+    chats = (await req.json())["chats"]
+    if not (chats == "*" or isinstance(chats, list) and all(isinstance(c, str) for c in chats)):
+        raise ValueError("chats: a list of chat ids or \"*\"")
+    set_assistant(chats)
+    return {"next": {"text": f"Your assistant may read {reads()}."}}
+
+
+if ADMIN_TOKEN and ASSISTANT:  # its token as the keeper gave it at start; the owner's pick of chats is kept
+    set_assistant(assistant_chats())
 
 
 # --- entry points -------------------------------------------------------------

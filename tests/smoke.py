@@ -406,6 +406,32 @@ app.waha, app.request_code = unlinked, fails
 ok(H.post("/admin/pair", headers=A, json={"phone": "15551234567"}).status_code == 502 and "pairing failed" in app.state()["detail"],
    "a failed pairing is a 502 and shows the real state")
 
+# the owner's actions (keeper features): the assistant's token from the start, Status, Link with phone, Choose chats
+ok(H.get("/admin/features", headers=A).json() == {"features": []}, "no assistant token: no actions")
+app.ASSISTANT, S = "s" * 40, "Bearer " + "s" * 40
+app.set_assistant(app.assistant_chats())
+ok([f["name"] for f in H.get("/admin/features", headers=A).json()["features"]] == ["status", "link", "chats"], "three actions")
+ok({c["chat_id"] for c in call(S, "list_chats")["chats"]} >= {"x@c.us", "g1@g.us"}, "the assistant reads all chats at first")
+app.kv_set("state", {"status": "needs_human", "detail": "logged out", "since": time.time()})
+r = H.get("/admin/state", headers=A).json()["next"]
+ok(r["text"] == "Not linked yet." and r["action"]["name"] == "link", "Status, not linked: on to linking")
+app.kv_set("pair_code", {}); app.request_code = lambda phone: "LINK0001"
+ok("Enter: LINK0001" in H.post("/admin/link", headers=A, json={"phone": "+15551234567"}).json()["next"]["text"], "Link with phone gives the code")
+r = H.post("/admin/link", headers=A, json={"phone": "12"})
+ok(r.status_code == 400 and "didn't work" in r.json()["error"], "a bad number: said in words")
+app.kv_set("state", {"status": "ok", "detail": "", "since": time.time()})
+app.kv_set("pair_code", {})  # past the quick-retry window
+ok(H.post("/admin/link", headers=A, json={"phone": "15551234567"}).status_code == 409, "no linking over a live link")
+ok("reads all chats" in H.get("/admin/state", headers=A).json()["next"]["text"], "Status, linked: what the assistant reads")
+ok(all(c["on"] for c in H.get("/admin/chat-options", headers=A).json()), "all ticked at first")
+ok(H.put("/admin/scope", headers=A, json={"chats": "g1@g.us"}).status_code == 400, "chats must be a list or *")
+ok(H.put("/admin/scope", headers=A, json={"chats": ["g1@g.us", "gone@g.us"]}).json()["next"]["text"] == "Your assistant may read 2 chats.", "Choose chats")
+ok([c["chat_id"] for c in call(S, "list_chats")["chats"]] == ["g1@g.us"], "the assistant reads only the chosen chats")
+o = {c["id"]: c["on"] for c in H.get("/admin/chat-options", headers=A).json()}
+ok(o["g1@g.us"] and o["gone@g.us"] and not o["x@c.us"], "the tick list: chosen ones ticked, a chosen one not seen yet kept")
+app.set_assistant(app.assistant_chats())  # a restart keeps the owner's pick
+ok([c["chat_id"] for c in call(S, "list_chats")["chats"]] == ["g1@g.us"], "a restart keeps the chosen chats")
+
 # the watchdog stops a link to another number than the one /admin/pair was given
 stops = []
 async def linked_other(method, path, raw=False, **kw):
